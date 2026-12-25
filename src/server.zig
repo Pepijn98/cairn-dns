@@ -89,8 +89,14 @@ pub const Server = struct {
     pub fn start(self: *Server) !void {
         if (self.running.load(.acquire)) return;
         self.running.store(true, .release);
-        errdefer self.stop();
+        errdefer {
+            self.stop();
+            self.udp_port = null;
+            self.tcp_port = null;
+        }
 
+        self.udp_port = null;
+        self.tcp_port = null;
         var bind_addr = try std.net.Address.parseIp(self.config.host, self.config.port);
 
         if (self.config.udp) {
@@ -101,9 +107,9 @@ pub const Server = struct {
             try net.setReuseAddr(sock);
             try posix.bind(sock, &bind_addr.any, bind_addr.getOsSockLen());
 
-            self.udp_socket = sock;
             self.udp_port = try net.localPort(sock);
             self.udp_thread = try std.Thread.spawn(.{}, udpLoop, .{ self, sock });
+            self.udp_socket = sock; // No more fallible work in this scope.
         }
 
         if (self.config.tcp) {
@@ -115,9 +121,9 @@ pub const Server = struct {
             try posix.bind(sock, &bind_addr.any, bind_addr.getOsSockLen());
             try posix.listen(sock, 256);
 
-            self.tcp_socket = sock;
             self.tcp_port = try net.localPort(sock);
             self.tcp_thread = try std.Thread.spawn(.{}, tcpAcceptLoop, .{ self, sock });
+            self.tcp_socket = sock; // No more fallible work in this scope.
         }
     }
 

@@ -146,6 +146,67 @@ pub fn recv(sock: posix.socket_t, buf: []u8, flags: u32) !usize {
     return posix.recv(sock, buf, flags);
 }
 
+/// Monotonic time budget shared by the phases of an operation.
+pub const Deadline = struct {
+    start: std.time.Instant,
+    ns: u64,
+
+    pub fn init(ms: u64) Deadline {
+        return .{ .start = std.time.Instant.now() catch unreachable, .ns = ms *| std.time.ns_per_ms };
+    }
+    pub fn remaining(self: Deadline) u64 {
+        const now = std.time.Instant.now() catch unreachable;
+        if (now.order(self.start) == .lt) return 0;
+        return self.ns -| now.since(self.start);
+    }
+    pub fn milliseconds(self: Deadline) u64 {
+        const left = self.remaining();
+        return if (left == 0) 0 else 1 + (left - 1) / std.time.ns_per_ms;
+    }
+    pub fn pollMs(self: Deadline) error{Timeout}!i32 {
+        const ms = self.milliseconds();
+        if (ms == 0) return error.Timeout;
+        return @intCast(@min(ms, 25));
+    }
+};
+
+pub fn waitWritable(sock: posix.socket_t, deadline: Deadline) !bool {
+    var fds = [_]posix.pollfd{.{ .fd = sock, .events = posix.POLL.OUT, .revents = 0 }};
+    return try posix.poll(&fds, try deadline.pollMs()) != 0;
+}
+
+pub fn connectUntil(sock: posix.socket_t, addr: std.net.Address, deadline: Deadline) !void {
+    if (deadline.remaining() == 0) return error.Timeout;
+    posix.connect(sock, &addr.any, addr.getOsSockLen()) catch |err| switch (err) {
+        error.WouldBlock => {
+            while (!try waitWritable(sock, deadline)) {}
+            var status: c_int = 0;
+            try getSockOpt(sock, posix.SOL.SOCKET, posix.SO.ERROR, std.mem.asBytes(&status));
+            if (status != 0) return error.NetworkError;
+        },
+        else => return err,
+    };
+}
+
+/// Requires a nonblocking socket. The caller must retire a stream on a
+/// failed partial write so a later frame cannot be mistaken for its tail.
+pub fn writeUntil(sock: posix.socket_t, data: []const u8, dest: ?std.net.Address, deadline: Deadline, active: *const std.atomic.Value(bool), expected: bool) !void {
+    var sent: usize = 0;
+    while (sent < data.len) {
+        if (active.load(.acquire) != expected) return error.Cancelled;
+        if (deadline.remaining() == 0) return error.Timeout;
+        const n = posix.sendto(sock, data[sent..], 0, if (dest) |*addr| &addr.any else null, if (dest) |addr| addr.getOsSockLen() else 0) catch |err| switch (err) {
+            error.WouldBlock => {
+                _ = try waitWritable(sock, deadline);
+                continue;
+            },
+            else => return err,
+        };
+        if (n == 0 or (dest != null and n != data.len)) return error.ConnectionClosed;
+        sent += n;
+    }
+}
+
 pub fn sendAll(sock: posix.socket_t, data: []const u8) !void {
     var sent: usize = 0;
     while (sent < data.len) {

@@ -399,3 +399,65 @@ test "duplicate explicit ID leaves original request registered" {
     }
     try testing.expect(ok);
 }
+
+test "TCP EOF rejects new queries immediately" {
+    var mock = MockServer{};
+    var server = dns.Server.init(testing.allocator, .{ .host = "127.0.0.1", .port = 0, .udp = false }, dns.Handler.init(&mock, MockServer.handle));
+    defer server.deinit();
+    try server.start();
+    const c = try dns.Client.connectIp(testing.allocator, "127.0.0.1", server.tcp_port.?, .tcp);
+    defer c.deinit();
+    var resp = try c.query("test.local", .a, .{});
+    defer resp.deinit();
+    server.stop();
+    for (0..1000) |_| {
+        if (c.disconnected.load(.acquire)) break;
+        std.Thread.sleep(std.time.ns_per_ms);
+    } else return error.MissedEof;
+    try testing.expectError(error.ConnectionClosed, c.query("test.local", .a, .{ .timeout_ms = 100 }));
+}
+
+test "TCP timeout includes write queue and does not consume the connection" {
+    var mock = MockServer{};
+    var server = dns.Server.init(testing.allocator, .{ .host = "127.0.0.1", .port = 0, .udp = false }, dns.Handler.init(&mock, MockServer.handle));
+    defer server.deinit();
+    try server.start();
+    const c = try dns.Client.connectIp(testing.allocator, "127.0.0.1", server.tcp_port.?, .tcp);
+    defer c.deinit();
+    const Holder = struct {
+        fn hold(client: *dns.Client, ready: *std.Thread.ResetEvent) void {
+            client.write_mutex.lock();
+            defer client.write_mutex.unlock();
+            ready.set();
+            std.Thread.sleep(150 * std.time.ns_per_ms);
+        }
+    };
+    {
+        var ready: std.Thread.ResetEvent = .{};
+        const t = try std.Thread.spawn(.{}, Holder.hold, .{ c, &ready });
+        defer t.join();
+        ready.wait();
+        try testing.expectError(error.Timeout, c.query("test.local", .a, .{ .timeout_ms = 20 }));
+    }
+    var resp = try c.query("test.local", .a, .{});
+    defer resp.deinit();
+}
+
+test "failed TCP startup rolls back UDP ownership and allows restart" {
+    const addr = try std.net.Address.parseIp("127.0.0.1", 0);
+    var listener = try addr.listen(.{});
+    defer listener.deinit();
+    var mock = MockServer{};
+    var server = dns.Server.init(testing.allocator, .{ .host = "127.0.0.1", .port = listener.listen_address.getPort() }, dns.Handler.init(&mock, MockServer.handle));
+    defer server.deinit();
+    if (server.start()) |_| return error.UnexpectedBind else |err| switch (err) {
+        error.AddressInUse, error.AccessDenied => {},
+        else => return err,
+    }
+    try testing.expect(server.udp_socket == null and server.tcp_socket == null);
+    try testing.expect(server.udp_thread == null and server.tcp_thread == null);
+    try testing.expect(server.udp_port == null and server.tcp_port == null);
+    server.config.port = 0;
+    try server.start();
+    try testing.expect(server.udp_socket != null and server.tcp_socket != null);
+}

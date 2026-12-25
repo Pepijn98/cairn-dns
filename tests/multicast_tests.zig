@@ -157,3 +157,22 @@ test "simultaneous zero-ID multicast requests receive their own answers" {
     }
     try testing.expect(ok[0] and ok[1]);
 }
+
+test "cancelAll returns Cancelled for pending multicast collection" {
+    const addr = try std.net.Address.parseIp("127.0.0.1", 0);
+    const sock = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM, posix.IPPROTO.UDP);
+    defer dns.net.closeSocket(sock);
+    try posix.bind(sock, &addr.any, addr.getOsSockLen());
+    var dest = addr;
+    dest.setPort(try dns.net.localPort(sock));
+    const mc = try dns.MulticastClient.connectToAddress(testing.allocator, dest, 1500);
+    defer mc.deinit();
+    const Worker = struct {
+        fn cancel(client: *dns.Client, receiver: posix.socket_t) void {
+            if (dns.net.waitReadable(receiver, 1000) catch return) client.cancelAll();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Worker.cancel, .{ mc.inner, sock });
+    defer t.join();
+    try testing.expectError(error.Cancelled, mc.queryMulticast("demo.local", .ptr, .{}));
+}

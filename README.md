@@ -114,3 +114,9 @@ and both transports enabled, the server selects one port for both.
 
 In presentation names, escape literal dots as `\.` and backslashes as `\\`.
 The parser limits each message to 65535 wire bytes and a 4 MiB logical decode budget.
+
+Query timeouts use a monotonic clock and cover serialization, waiting for the
+writer, socket writes and response collection. A TCP fallback shares the
+remaining lookup time. After TCP disconnect, create a new client. Call
+`close()` to cancel outstanding operations, join the callers, then `deinit()`.
+Multicast collection returns `error.Cancelled` when cancelled.

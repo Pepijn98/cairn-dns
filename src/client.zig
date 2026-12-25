@@ -47,6 +47,7 @@ const reader_poll_ms: i32 = 25;
 
 const PendingQuery = struct {
     request: protocol.Message,
+    stop_write: std.atomic.Value(bool) = .init(false),
     mutex: std.Thread.Mutex = .{},
     cond: std.Thread.Condition = .{},
     done: bool = false,
@@ -55,6 +56,7 @@ const PendingQuery = struct {
 
 const PendingMulticast = struct {
     request: protocol.Message,
+    stop_write: std.atomic.Value(bool) = .init(false),
     mutex: std.Thread.Mutex = .{},
     cond: std.Thread.Condition = .{},
     cancelled: bool = false,
@@ -72,6 +74,8 @@ pub const Client = struct {
     is_multicast: bool,
 
     closed: std.atomic.Value(bool) = .init(false),
+    disconnected: std.atomic.Value(bool) = .init(false),
+    close_mutex: std.Thread.Mutex = .{},
     socket_closed: bool = false,
 
     write_mutex: std.Thread.Mutex = .{},
@@ -86,10 +90,10 @@ pub const Client = struct {
         return switch (config.transport) {
             .udp => createUdp(allocator, config.server, config.default_timeout_ms, false),
             .tcp => blk: {
-                const sock = posix.socket(config.server.any.family, posix.SOCK.STREAM, posix.IPPROTO.TCP) catch return error.SocketError;
+                const sock = posix.socket(config.server.any.family, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, posix.IPPROTO.TCP) catch return error.SocketError;
                 errdefer net.closeSocket(sock);
                 net.setKeepAlive(sock);
-                posix.connect(sock, &config.server.any, config.server.getOsSockLen()) catch return error.NetworkError;
+                net.connectUntil(sock, config.server, net.Deadline.init(config.default_timeout_ms)) catch |err| return ioError(err);
                 break :blk initWithSocket(allocator, sock, config.server, .tcp, config.default_timeout_ms, false);
             },
         };
@@ -134,7 +138,7 @@ pub const Client = struct {
         // and a fresh OS-selected source port for every concurrent request).
         if (!is_multicast) return initWithSocket(allocator, null, server, .udp, default_timeout_ms, false);
         const family = server.any.family;
-        const sock = posix.socket(family, posix.SOCK.DGRAM, posix.IPPROTO.UDP) catch return error.SocketError;
+        const sock = posix.socket(family, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, posix.IPPROTO.UDP) catch return error.SocketError;
         errdefer net.closeSocket(sock);
 
         net.disableUdpConnReset(sock);
@@ -176,6 +180,8 @@ pub const Client = struct {
 
     /// Cancels pending queries, stops the reader thread, and closes the socket. Idempotent.
     pub fn close(self: *Client) void {
+        self.close_mutex.lock();
+        defer self.close_mutex.unlock();
         self.closed.store(true, .release);
         self.cancelAll();
 
@@ -183,13 +189,15 @@ pub const Client = struct {
             t.join();
             self.reader_thread = null;
         }
+        self.write_mutex.lock();
+        defer self.write_mutex.unlock();
         if (!self.socket_closed) {
             if (self.socket) |sock| net.closeSocket(sock);
             self.socket_closed = true;
         }
     }
 
-    /// Closes the client and frees its memory.
+    /// Closes the client and frees its memory. Join all callers before deinit.
     pub fn deinit(self: *Client) void {
         self.close();
         self.pending_unicast.deinit(self.allocator);
@@ -246,6 +254,7 @@ pub const Client = struct {
         msg: protocol.Message,
         opts: QueryOptions,
     ) Error![]u8 {
+        const deadline = net.Deadline.init(opts.timeout_ms orelse self.default_timeout_ms);
         var stack_buf: [512]u8 = undefined;
         var heap_buf: ?[]u8 = null;
         defer if (heap_buf) |b| self.allocator.free(b);
@@ -266,6 +275,7 @@ pub const Client = struct {
             self.cache_mutex.lock();
             defer self.cache_mutex.unlock();
             if (self.closed.load(.acquire)) return error.Cancelled;
+            if (self.disconnected.load(.acquire)) return error.ConnectionClosed;
             const entry = try self.pending_unicast.getOrPut(self.allocator, id);
             if (entry.found_existing) return error.TransactionInUse;
             entry.value_ptr.* = &pending;
@@ -276,8 +286,8 @@ pub const Client = struct {
             _ = self.pending_unicast.remove(id);
             self.cache_mutex.unlock();
         }
-        if (self.socket == null) return self.exchangeUdp(&pending, encoded, opts.timeout_ms orelse self.default_timeout_ms);
-        self.writeEncoded(encoded) catch |err| {
+        if (self.socket == null) return self.exchangeUdp(&pending, encoded, deadline);
+        self.writeEncoded(encoded, deadline, &pending.stop_write) catch |err| {
             pending.mutex.lock();
             defer pending.mutex.unlock();
             pending.done = true;
@@ -287,14 +297,11 @@ pub const Client = struct {
             return err;
         };
 
-        const timeout_ms = opts.timeout_ms orelse self.default_timeout_ms;
-        const deadline_ns = nowNs() +| (timeout_ms *| std.time.ns_per_ms);
-
         pending.mutex.lock();
         while (!pending.done) {
-            const now = nowNs();
-            if (now >= deadline_ns) break;
-            pending.cond.timedWait(&pending.mutex, deadline_ns - now) catch |err| switch (err) {
+            const left = deadline.remaining();
+            if (left == 0) break;
+            pending.cond.timedWait(&pending.mutex, left) catch |err| switch (err) {
                 error.Timeout => break,
             };
         }
@@ -306,25 +313,24 @@ pub const Client = struct {
         return pending.result orelse error.Cancelled;
     }
 
-    fn exchangeUdp(self: *Client, pending: *PendingQuery, encoded: []const u8, timeout_ms: u64) Error![]u8 {
-        const sock = posix.socket(self.server.any.family, posix.SOCK.DGRAM, posix.IPPROTO.UDP) catch return error.SocketError;
+    fn exchangeUdp(self: *Client, pending: *PendingQuery, encoded: []const u8, deadline: net.Deadline) Error![]u8 {
+        const sock = posix.socket(self.server.any.family, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, posix.IPPROTO.UDP) catch return error.SocketError;
         defer net.closeSocket(sock);
         net.disableUdpConnReset(sock);
-        posix.connect(sock, &self.server.any, self.server.getOsSockLen()) catch return error.NetworkError;
-        const n = posix.sendto(sock, encoded, 0, null, 0) catch return error.NetworkError;
-        if (n != encoded.len) return error.NetworkError;
-        const deadline = nowNs() +| (timeout_ms *| std.time.ns_per_ms);
+        net.connectUntil(sock, self.server, deadline) catch |err| return ioError(err);
+        net.writeUntil(sock, encoded, null, deadline, &pending.stop_write, false) catch |err| return ioError(err);
         var buf: [65535]u8 = undefined;
         while (true) {
             pending.mutex.lock();
             const cancelled = pending.done;
             pending.mutex.unlock();
             if (cancelled) return error.Cancelled;
-            const left = deadline -| nowNs();
-            if (left == 0) return error.Timeout;
-            const ms: i32 = @intCast(@min(reader_poll_ms, 1 + (left - 1) / std.time.ns_per_ms));
+            const ms = try deadline.pollMs();
             if (!(net.waitReadable(sock, ms) catch return error.NetworkError)) continue;
-            const len = net.recv(sock, &buf, 0) catch return error.NetworkError;
+            const len = net.recv(sock, &buf, 0) catch |err| switch (err) {
+                error.WouldBlock => continue,
+                else => return error.NetworkError,
+            };
             if (matches(pending.request, buf[0..len])) return self.allocator.dupe(u8, buf[0..len]);
         }
     }
@@ -348,6 +354,7 @@ pub const Client = struct {
         msg: protocol.Message,
         timeout_ms: u64,
     ) Error!protocol.Parsed([]protocol.Message) {
+        const deadline = net.Deadline.init(timeout_ms);
         var stack_buf: [512]u8 = undefined;
         var heap_buf: ?[]u8 = null;
         defer if (heap_buf) |b| self.allocator.free(b);
@@ -375,20 +382,18 @@ pub const Client = struct {
             try self.pending_multicast.put(self.allocator, &pending, {});
         }
 
-        self.writeEncoded(encoded) catch |err| {
+        self.writeEncoded(encoded, deadline, &pending.stop_write) catch |err| {
             self.cache_mutex.lock();
             _ = self.pending_multicast.remove(&pending);
             self.cache_mutex.unlock();
             return err;
         };
 
-        const deadline_ns = nowNs() +| (timeout_ms *| std.time.ns_per_ms);
-
         pending.mutex.lock();
         while (!pending.cancelled) {
-            const now = nowNs();
-            if (now >= deadline_ns) break;
-            pending.cond.timedWait(&pending.mutex, deadline_ns - now) catch |err| switch (err) {
+            const left = deadline.remaining();
+            if (left == 0) break;
+            pending.cond.timedWait(&pending.mutex, left) catch |err| switch (err) {
                 error.Timeout => break,
             };
         }
@@ -398,9 +403,11 @@ pub const Client = struct {
         _ = self.pending_multicast.remove(&pending);
         pending.mutex.lock();
         const raw_count = pending.responses.items.len;
+        const cancelled = pending.cancelled;
         pending.mutex.unlock();
         self.cache_mutex.unlock();
 
+        if (cancelled) return error.Cancelled;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         errdefer arena.deinit();
         const aa = arena.allocator();
@@ -415,29 +422,38 @@ pub const Client = struct {
         return .{ .arena = arena, .value = try parsed_list.toOwnedSlice(aa) };
     }
 
-    fn writeEncoded(self: *Client, encoded: []const u8) Error!void {
-        self.write_mutex.lock();
-        defer self.write_mutex.unlock();
+    fn ioError(err: anyerror) Error {
+        return switch (err) {
+            error.Cancelled => error.Cancelled,
+            error.Timeout, error.ConnectionTimedOut => error.Timeout,
+            error.ConnectionClosed, error.ConnectionResetByPeer, error.BrokenPipe => error.ConnectionClosed,
+            else => error.NetworkError,
+        };
+    }
 
-        if (self.closed.load(.acquire)) return error.Cancelled;
-
-        switch (self.transport) {
-            .udp => {
-                const n = posix.sendto(
-                    self.socket.?,
-                    encoded,
-                    0,
-                    &self.server.any,
-                    self.server.getOsSockLen(),
-                ) catch return error.NetworkError;
-                if (n != encoded.len) return error.NetworkError;
-            },
-            .tcp => {
-                const framed = try protocol.encodeFrame(self.allocator, encoded);
-                defer self.allocator.free(framed);
-                net.sendAll(self.socket.?, framed) catch return error.NetworkError;
-            },
+    fn writeEncoded(self: *Client, encoded: []const u8, deadline: net.Deadline, stop: *const std.atomic.Value(bool)) Error!void {
+        while (!self.write_mutex.tryLock()) {
+            if (stop.load(.acquire)) return error.Cancelled;
+            if (self.closed.load(.acquire)) return error.Cancelled;
+            const left = deadline.remaining();
+            if (left == 0) return error.Timeout;
+            std.Thread.sleep(@min(left, std.time.ns_per_ms));
         }
+        defer self.write_mutex.unlock();
+        if (self.closed.load(.acquire)) return error.Cancelled;
+        if (self.disconnected.load(.acquire)) return error.ConnectionClosed;
+        if (stop.load(.acquire)) return error.Cancelled;
+        if (deadline.remaining() == 0) return error.Timeout;
+        if (self.transport == .udp) {
+            net.writeUntil(self.socket.?, encoded, self.server, deadline, stop, false) catch |err| return ioError(err);
+            return;
+        }
+        const framed = try protocol.encodeFrame(self.allocator, encoded);
+        defer self.allocator.free(framed);
+        net.writeUntil(self.socket.?, framed, null, deadline, stop, false) catch |err| {
+            self.disconnect(ioError(err));
+            return ioError(err);
+        };
     }
 
     fn relevant(msg: protocol.Message, resp: protocol.Message) bool {
@@ -451,12 +467,13 @@ pub const Client = struct {
 
     /// Keep raw query semantics intact. Only typed lookups interpret DNS status.
     fn lookup(self: *Client, host: protocol.Name, kind: protocol.RecordType) Error!protocol.Parsed(protocol.Message) {
+        const deadline = net.Deadline.init(self.default_timeout_ms);
         var resp = try self.query(host, kind, .{});
         if (resp.value.header.options.tc and self.transport == .udp and !self.is_multicast) {
             resp.deinit();
-            const tcp = try connect(self.allocator, .{ .server = self.server, .transport = .tcp, .default_timeout_ms = self.default_timeout_ms });
+            const tcp = try connect(self.allocator, .{ .server = self.server, .transport = .tcp, .default_timeout_ms = deadline.milliseconds() });
             defer tcp.deinit();
-            resp = try tcp.query(host, kind, .{});
+            resp = try tcp.query(host, kind, .{ .timeout_ms = deadline.milliseconds() });
         }
         errdefer resp.deinit();
         const flags = resp.value.header.options;
@@ -746,14 +763,19 @@ pub const Client = struct {
         }
     }
 
+    fn disconnect(self: *Client, err: Error) void {
+        self.disconnected.store(true, .release);
+        self.failAllPending(err);
+    }
+
     fn tcpReaderLoop(self: *Client) void {
         var decoder = protocol.FrameDecoder.init(self.allocator);
         defer decoder.deinit();
 
         var buf: [8192]u8 = undefined;
-        while (!self.closed.load(.acquire)) {
+        while (!self.closed.load(.acquire) and !self.disconnected.load(.acquire)) {
             const readable = net.waitReadable(self.socket.?, reader_poll_ms) catch {
-                self.failAllPending(error.NetworkError);
+                self.disconnect(error.NetworkError);
                 break;
             };
             if (!readable or self.closed.load(.acquire)) continue;
@@ -761,23 +783,23 @@ pub const Client = struct {
             const n = net.recv(self.socket.?, &buf, 0) catch |err| switch (err) {
                 error.WouldBlock => continue,
                 else => {
-                    if (!self.closed.load(.acquire)) self.failAllPending(error.ConnectionClosed);
+                    if (!self.closed.load(.acquire)) self.disconnect(error.ConnectionClosed);
                     break;
                 },
             };
             if (n == 0) {
-                if (!self.closed.load(.acquire)) self.failAllPending(error.ConnectionClosed);
+                if (!self.closed.load(.acquire)) self.disconnect(error.ConnectionClosed);
                 break;
             }
 
             decoder.push(buf[0..n]) catch {
-                self.failAllPending(error.OutOfMemory);
+                self.disconnect(error.OutOfMemory);
                 break;
             };
 
             while (true) {
                 const frame = (decoder.next(self.allocator) catch {
-                    self.failAllPending(error.OutOfMemory);
+                    self.disconnect(error.OutOfMemory);
                     return;
                 }) orelse break;
                 defer self.allocator.free(frame);
@@ -836,6 +858,7 @@ pub const Client = struct {
                 if (q.result) |res| {
                     if (res) |bytes| self.allocator.free(bytes) else |_| {}
                 }
+                q.stop_write.store(true, .release);
                 q.result = err;
                 q.done = true;
                 q.cond.signal();
@@ -847,14 +870,10 @@ pub const Client = struct {
         while (mc_it.next()) |mq_ptr| {
             const mq = mq_ptr.*;
             mq.mutex.lock();
+            mq.stop_write.store(true, .release);
             mq.cancelled = true;
             mq.cond.signal();
             mq.mutex.unlock();
         }
     }
 };
-
-fn nowNs() u64 {
-    const ts = std.time.nanoTimestamp();
-    return if (ts <= 0) 0 else @intCast(ts);
-}
