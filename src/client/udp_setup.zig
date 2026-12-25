@@ -45,10 +45,13 @@ fn attempt(io: anytype, server: std.net.Address, deadline: net.Deadline) core.Er
 
 fn open(io: anytype, client: *core.Client, deadline: net.Deadline, stop: *const Stop) core.Error!Socket {
     var retries: u8 = 0;
+    var resource_errors: u16 = 0; // Initial attempt plus up to 255 retries.
+    errdefer if (resource_errors != 0) core.meter(client).recordUdpSetup(resource_errors, retries, false);
     try check(stop, deadline);
     while (true) {
-        return attempt(io, client.server, deadline) catch |err| {
+        const sock = attempt(io, client.server, deadline) catch |err| {
             if (err != error.SystemResources) return err;
+            resource_errors += 1;
             try check(stop, deadline);
             if (retries == client.udp_socket_retries) return err;
             if (retries != 0) {
@@ -58,6 +61,8 @@ fn open(io: anytype, client: *core.Client, deadline: net.Deadline, stop: *const 
             retries += 1;
             continue;
         };
+        if (retries != 0) core.meter(client).recordUdpSetup(resource_errors, retries, true);
+        return sock;
     }
 }
 
@@ -157,6 +162,12 @@ test "UDP socket recovery closes each failed socket and sends only once" {
         try testing.expectEqual(1, io.writes);
         try testing.expectEqual(1, client.stats().udp.sent);
         try testing.expectEqual(5, client.stats().udp.bytes_sent);
+        const s = client.stats();
+        try testing.expectEqual(errors, s.udp_socket_resource_errors);
+        try testing.expectEqual(errors, s.udp_socket_retries);
+        try testing.expectEqual(@as(u64, @intFromBool(errors != 0)), s.udp_socket_recoveries);
+        try testing.expectEqual(0, s.udp_socket_retry_failures);
+        try testing.expectEqual(if (errors == 0) @as(f64, 0) else 100, s.udpSocketRecoveryPercent());
     }
 }
 
@@ -166,6 +177,11 @@ test "UDP creation failures share the retry limit with connect failures" {
     const stop = Stop.init(false);
     var io = Fake{ .creation_errors = 1, .connect_errors = 2 };
     try testing.expectError(error.SystemResources, io.run(client, net.Deadline.init(1000), &stop));
+    const s = client.stats();
+    try testing.expectEqual(3, s.udp_socket_resource_errors);
+    try testing.expectEqual(2, s.udp_socket_retries);
+    try testing.expectEqual(0, s.udp_socket_recoveries);
+    try testing.expectEqual(1, s.udp_socket_retry_failures);
     try testing.expectEqual(3, io.creates);
     try testing.expectEqual(2, io.closes);
     try testing.expectEqual(0, io.writes);
@@ -180,6 +196,9 @@ test "UDP setup respects disabled retries and propagates unrelated errors" {
         const err: core.Error = if (limit == 0) error.SystemResources else error.NetworkError;
         var io = Fake{ .terminal = err };
         try testing.expectError(err, io.run(client, net.Deadline.init(1000), &stop));
+        const s = client.stats();
+        try testing.expectEqual(@as(u64, @intFromBool(limit == 0)), s.udp_socket_resource_errors);
+        try testing.expectEqual(0, s.udp_socket_retries + s.udp_socket_recoveries + s.udp_socket_retry_failures);
         try testing.expectEqual(1, io.creates);
         try testing.expectEqual(1, io.closes);
         try testing.expectEqual(0, io.writes);
@@ -196,6 +215,7 @@ test "UDP send failures are never retried" {
     try testing.expectEqual(1, io.closes);
     try testing.expectEqual(1, io.writes);
     try testing.expectEqual(0, client.stats().udp.sent);
+    try testing.expectEqual(0, client.stats().udp_socket_resource_errors);
 }
 
 test "UDP setup observes the original timeout, pending cancellation and operation generation" {
@@ -225,4 +245,28 @@ test "UDP backoff cannot start another socket after the lookup expires" {
     try testing.expectEqual(2, io.creates);
     try testing.expectEqual(2, io.closes);
     try testing.expectEqual(0, io.writes);
+}
+
+test "UDP health counts one outcome per retried setup and snapshots remain independent" {
+    const client = try testClient(2);
+    defer client.deinit();
+    const stop = Stop.init(false);
+    var io = Fake{ .creation_errors = 1, .connect_errors = 1 };
+    try io.run(client, net.Deadline.init(1000), &stop);
+    const first = client.stats();
+    io = .{ .connect_errors = 1, .terminal = error.NetworkError };
+    try testing.expectError(error.NetworkError, io.run(client, net.Deadline.init(1000), &stop));
+    const s = client.stats();
+    try testing.expectEqual(100.0, first.udpSocketRecoveryPercent());
+    try testing.expectEqual(50.0, s.udpSocketRecoveryPercent());
+    try testing.expectEqual(1, s.udp.sent);
+    var out = std.Io.Writer.Allocating.init(testing.allocator);
+    defer out.deinit();
+    try s.writePrometheus(&out.writer);
+    for ([_][]const u8{
+        "dns_client_udp_socket_resource_errors_total 3\n",
+        "dns_client_udp_socket_retries_total 3\n",
+        "dns_client_udp_socket_recoveries_total 1\n",
+        "dns_client_udp_socket_retry_failures_total 1\n",
+    }) |line| try testing.expectEqual(1, std.mem.count(u8, out.written(), line));
 }

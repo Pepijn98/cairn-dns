@@ -45,52 +45,8 @@ pub const QueryTypes = struct {
     }
 };
 
-pub fn ratio(numerator: u64, denominator: u64) f64 {
-    if (denominator == 0) return 0;
-    return @as(f64, @floatFromInt(numerator)) / @as(f64, @floatFromInt(denominator));
-}
-
-/// Duration of a query or a TCP phase, including unsuccessful attempts.
-pub const Latency = struct {
-    pub const bounds_us = [_]u64{
-        50,      100,     250,     500,       1_000,     2_500,     5_000,      10_000,     25_000, 50_000,
-        100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000, 30_000_000,
-    };
-
-    count: u64 = 0,
-    sum_ns: u64 = 0,
-    min_ns: u64 = 0,
-    max_ns: u64 = 0,
-    /// Non-cumulative counts. The last bucket is above the last finite bound.
-    buckets: [bounds_us.len + 1]u64 = @splat(0),
-
-    pub fn observe(self: *Latency, ns: u64) void {
-        if (self.count == 0 or ns < self.min_ns) self.min_ns = ns;
-        self.max_ns = @max(self.max_ns, ns);
-        self.sum_ns +|= ns;
-        self.count +|= 1;
-        var index: usize = 0;
-        while (index < bounds_us.len and ns > bounds_us[index] * std.time.ns_per_us) index += 1;
-        self.buckets[index] +|= 1;
-    }
-
-    pub fn meanMs(self: *const Latency) f64 {
-        return ratio(self.sum_ns, self.count) / std.time.ns_per_ms;
-    }
-
-    /// Nearest-rank bucket upper bound, capped at the observed maximum.
-    /// Returns zero before the first completion.
-    pub fn percentileMs(self: *const Latency, comptime p: u8) f64 {
-        if (p == 0 or p > 100) @compileError("percentile must be between 1 and 100");
-        const rank = (@as(u128, self.count) * p + 99) / 100;
-        var cumulative: u64 = 0;
-        for (bounds_us, self.buckets[0..bounds_us.len]) |bound, n| {
-            cumulative +|= n;
-            if (cumulative >= rank) return ratio(@min(self.max_ns, bound * std.time.ns_per_us), std.time.ns_per_ms);
-        }
-        return ratio(self.max_ns, std.time.ns_per_ms);
-    }
-};
+pub const ratio = @import("stats/latency.zig").ratio;
+pub const Latency = @import("stats/latency.zig").Latency;
 
 pub const TcpOutcome = enum { ok, failed, timeout, cancelled };
 
@@ -200,11 +156,20 @@ pub const Snapshot = struct {
     rcodes: [16]u64 = @splat(0),
     truncated_responses: u64 = 0,
     udp_truncated_responses: u64 = 0,
+    udp_socket_resource_errors: u64 = 0,
+    udp_socket_retries: u64 = 0,
+    udp_socket_recoveries: u64 = 0,
+    udp_socket_retry_failures: u64 = 0,
     tcp_connect: TcpStats = .{},
     tcp_fallbacks: u64 = 0,
     tcp_fallback: TcpStats = .{},
     pool: PoolStats = .{},
     multicast_duplicates: u64 = 0,
+
+    /// Successful setups among completed retry sequences. Zero without retries.
+    pub fn udpSocketRecoveryPercent(self: *const Snapshot) f64 {
+        return 100 * ratio(self.udp_socket_recoveries, self.udp_socket_recoveries +| self.udp_socket_retry_failures);
+    }
 
     /// Includes raw queries. Ignores unmatched datagrams, TCP and multicast.
     pub fn udpTruncationPercent(self: *const Snapshot) f64 {
@@ -309,6 +274,22 @@ pub const Store = struct {
         if (flags.tc) {
             self.value.truncated_responses +|= 1;
             if (transport == .udp) self.value.udp_truncated_responses +|= 1;
+        }
+    }
+
+    // Publish a completed retry sequence atomically. Ordinary UDP setup
+    // needs no extra lock and never reaches this method.
+    pub fn recordUdpSetup(self: *Store, resource_errors: u16, retries: u8, recovered: bool) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const s = &self.value;
+        s.udp_socket_resource_errors +|= resource_errors;
+        s.udp_socket_retries +|= retries;
+        if (retries == 0) return;
+        if (recovered) {
+            s.udp_socket_recoveries +|= 1;
+        } else {
+            s.udp_socket_retry_failures +|= 1;
         }
     }
 

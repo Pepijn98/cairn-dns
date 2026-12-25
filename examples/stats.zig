@@ -1,5 +1,5 @@
 //! Run zig build stats, optionally followed by -- --pool, -- --prometheus,
-//! -- --summary or -- --benchmark-pool.
+//! -- --summary, -- --benchmark-pool or -- --stress-udp.
 //! All traffic stays on loopback. Missing names and TCP retries are intentional.
 const std = @import("std");
 const dns = @import("dns");
@@ -36,6 +36,7 @@ pub fn main() !void {
     var pooled = false;
     var summary = false;
     var compare = false;
+    var stress = false;
     for (args[1..]) |arg| {
         if (std.mem.eql(u8, arg, "--prometheus")) {
             prometheus = true;
@@ -45,15 +46,18 @@ pub fn main() !void {
             summary = true;
         } else if (std.mem.eql(u8, arg, "--benchmark-pool")) {
             compare = true;
+        } else if (std.mem.eql(u8, arg, "--stress-udp")) {
+            stress = true;
         } else return error.ExpectedStatsOption;
     }
-    if ((compare and args.len != 2) or (prometheus and summary)) return error.IncompatibleOptions;
+    if (((compare or stress) and args.len != 2) or (prometheus and summary)) return error.IncompatibleOptions;
 
     var resolver = Resolver{};
     const handler = dns.Handler.init(&resolver, Resolver.handle);
     var buffer: [4096]u8 = undefined;
     var stdout = std.fs.File.stdout().writer(&buffer);
     const out = &stdout.interface;
+    if (stress) return benchmark.stress(allocator, handler, out);
     if (compare) return benchmark.run(allocator, handler, out);
 
     var server = dns.Server.init(allocator, .{ .port = 0 }, handler);
@@ -110,6 +114,7 @@ pub fn main() !void {
         try out.writeAll("Phase           OK   Failed   Timeout   Cancelled   Mean ms   P95 ms   P99 ms\n");
         try printPhase(out, "TCP connect", &stats.tcp_connect);
         try printPhase(out, "TCP fallback", &stats.tcp_fallback);
+        try benchmark.printHealth(out, stats);
         if (pooled) {
             const pool = stats.pool;
             try out.print("\nPool   Created {d}   Reused {d} ({d:.1}% hits)   Misses {d}   Active {d}   Idle {d}\n", .{
@@ -159,7 +164,10 @@ fn printSummary(allocator: std.mem.Allocator, port: u16, out: *std.Io.Writer, po
         const before = client.stats();
         var timer = try std.time.Timer.start();
         for (&samples, 1..) |*ns, i| {
-            errdefer std.debug.print("Lookup benchmark failed (scenario={s}, query={d})\n", .{ scenario.label, i });
+            errdefer {
+                std.debug.print("Lookup benchmark failed (scenario={s}, query={d})\n", .{ scenario.label, i });
+                benchmark.reportFailure(client.stats());
+            }
             const result = if (scenario.aaaa)
                 client.lookupAaaa(scenario.name, 0)
             else

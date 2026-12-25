@@ -81,6 +81,57 @@ how often another fallback arrives before a connection expires.
 
 </details>
 
+### UDP socket stress test
+
+```sh
+zig build stats -Doptimize=ReleaseSafe -- --stress-udp
+```
+
+This loopback run shares one UDP client across four callers for 1,000,000
+lookups. Every tenth query needs TCP and the pool allows one connection.
+The benchmark raises the UDP rate limit only on its own loopback server.
+It checks each answer count, transport totals and retry accounting and
+returns an error if a lookup fails.
+
+One Windows x86-64 run with Zig 0.15.2 completed all 1,000,000 lookups
+with one UDP send per lookup, 100,000 successful TCP fallbacks, one TCP
+connection and zero timeouts. All 11 socket setup resource errors recovered
+on the first retry. These errors occurred naturally and may be absent on
+other runs. The [regression tests](src/client/udp_setup.zig) also exercise
+forced failures, cancellation and deadline expiry.
+
+```text
+     QPS   p50 ms   p95 ms   p99 ms   Resource errors   Retries   Recovered   Failed retries
+ 14511.6    0.263    0.392    0.489                11        11          11                0
+```
+
+<details>
+<summary>UDP recovery benchmark comparison</summary>
+
+Five complete pairs of `--summary` and `--benchmark-pool` runs compared
+the recovery build with `677d74c` on Windows x86-64, Zig 0.15.2 ReleaseSafe.
+An incomplete pair was rerun after the baseline returned `NetworkError`.
+Median UDP A throughput moved from 3,851 to 3,815 QPS. The four-caller,
+one-connection scenario with 10% fallback varied more, dropping from
+11,507 to 9,581 QPS.
+
+A follow-up used the same baseline benchmark code for both builds, running
+only the four pooled scenarios below in 16 alternating pairs. Each row
+covered 800 lookups per run. The QPS change is the median of the percentage
+changes within individual pairs. The latency columns show median p99 in ms.
+
+| Callers | Fallback | Cap | Paired QPS change | p99 before | p99 after |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 10% | 4 | +1.2% | 0.452 | 0.437 |
+| 4 | 10% | 1 | −3.6% | 0.650 | 0.678 |
+| 4 | 10% | 4 | −3.8% | 0.624 | 0.618 |
+| 4 | 100% | 1 | −3.9% | 0.626 | 0.675 |
+
+The concurrent cases were slower on balance, though each scenario had
+both faster and slower runs. The comparison does not isolate a cause.
+
+</details>
+
 ## Modules & Layout
 
 Import `dns` through [src/root.zig](src/root.zig). The package exposes both
@@ -91,12 +142,12 @@ using those names as the implementation moves between files.
 | Area | Where to start |
 | --- | --- |
 | [Client API](src/client.zig) | [Core](src/client/core.zig) owns client state, connection setup, cancellation and shutdown. |
-| Query I/O | [Exchange](src/client/exchange.zig) registers queries, writes requests and receives unicast UDP replies. The [reader](src/client/reader.zig) dispatches TCP and multicast replies and wakes pending callers. |
+| Query I/O | [Exchange](src/client/exchange.zig) registers queries and receives unicast UDP replies. [UDP setup](src/client/udp_setup.zig) handles socket retries and the first send. The [reader](src/client/reader.zig) dispatches TCP and multicast replies and wakes pending callers. |
 | Resolution | [Typed lookups](src/client/lookup.zig) check DNS status and follow CNAMEs. [Discovery](src/client/discovery.zig) uses [SRV ordering](src/srv.zig) and enforces the service policy across follow-up lookups. |
 | TCP fallback | [Fallback](src/client/fallback.zig) retries a truncated UDP reply within the original deadline. The optional [pool](src/client/tcp_pool.zig) manages exclusive leases and idle expiry. |
 | Multicast | [MulticastClient](src/multicast.zig) selects the interface and sends mDNS queries. [Collection](src/client/multicast.zig) matches, deduplicates and limits responses. |
 | [Protocol API](src/protocol.zig) | [Type definitions](src/protocol/types.zig) cover headers, names, records and TXT data. The [reader](src/protocol/reader.zig) validates wire data and bounds allocation. The [writer](src/protocol/writer.zig) compresses names. [Framing](src/protocol/frame.zig) handles TCP length prefixes. |
-| Monitoring | [Client statistics](src/stats.zig) track outcomes and latency histograms. The [Prometheus exporter](src/stats/prometheus.zig) serializes snapshots. |
+| Monitoring | [Client statistics](src/stats.zig) track outcomes and [latency histograms](src/stats/latency.zig). The [Prometheus exporter](src/stats/prometheus.zig) serializes snapshots. |
 | Networking | [Socket helpers](src/net.zig) cover UDP, TCP, multicast, deadlines and resolver configuration. [Windows TCP setup](src/windows_connect.zig) uses Winsock. |
 | Server | [Server](src/server.zig) runs UDP and TCP handlers with per-request arenas, UDP truncation and connection limits. |
 
@@ -117,7 +168,9 @@ The [client](tests/client_tests.zig), [server](tests/server_tests.zig),
 suites share [loopback fixtures](tests/support/mock_server.zig).
 [Pooling](tests/pool_tests.zig), [multicast](tests/multicast_tests.zig),
 [SRV](tests/srv_tests.zig) and the [wire protocol](tests/protocol_tests.zig)
-have dedicated suites. Register new test roots in [build.zig](build.zig).
+have dedicated suites. The internal [client tests](src/client.zig) include
+simulated [UDP setup faults](src/client/udp_setup.zig) so the retry paths
+are tested even when the OS has plenty of free sockets. Register new test roots in [build.zig](build.zig).
 
 <details>
 <summary>Performance check for the module split</summary>
@@ -228,6 +281,26 @@ query separately. A query rejected before sending still has an outcome.
 All counters cover one client's lifetime. Only `qpsSince` uses the interval
 between snapshots. Rates and latency summaries return zero without samples.
 
+### UDP socket health
+
+The demo prints socket setup totals. Read the same fields from `client.stats()`.
+Each unicast UDP setup publishes its counters together when it finishes.
+Retrying setup adds to the original lookup latency. It does not increment the
+query count or send another DNS packet.
+
+| Field | What it counts |
+| --- | --- |
+| `udp_socket_resource_errors` | Each `SystemResources` error during UDP socket creation or connect, including the initial attempt and errors with retries disabled. |
+| `udp_socket_retries` | Additional setup attempts actually started. |
+| `udp_socket_recoveries` | Setups that succeeded after at least one retry, counted once each. |
+| `udp_socket_retry_failures` | Setups that ended unsuccessfully after starting a retry, including cancellation or timeout. |
+| `udpSocketRecoveryPercent()` | Recoveries divided by recoveries plus failed retry sequences, as a percentage. Returns zero without samples. |
+
+A setup that succeeds on its third attempt adds two resource errors, two
+retries and one recovery. A later write or response failure affects the DNS
+outcome separately. See [response handling](#response-handling) for the retry
+limit and [the loopback stress test](#udp-socket-stress-test) for a longer run.
+
 ### TCP connections and fallbacks
 
 Sample output from `zig build stats -Doptimize=ReleaseSafe` on Windows.
@@ -322,6 +395,11 @@ The `dns_client_tcp_pool_` prefix covers the four live gauges above, the
 `hit_ratio` and `miss_ratio` gauges (0 to 1), counters named after the fields
 with a `_total` suffix, and the `acquisition_duration_seconds` histogram.
 
+The four [UDP setup counters](#udp-socket-health) use their field names
+with the `dns_client_` prefix and `_total` suffix. Check recoveries alongside
+failures. A timeout or cancellation before the first retry can leave a
+resource error without either outcome.
+
 Example PromQL for a single target follows.
 
 ```promql
@@ -332,6 +410,8 @@ histogram_quantile(0.99, sum by (le) (rate(dns_client_tcp_fallback_duration_seco
 sum by (outcome) (rate(dns_client_tcp_fallback_completed_total[5m]))
 histogram_quantile(0.95, sum by (le) (rate(dns_client_tcp_pool_acquisition_duration_seconds_bucket[5m])))
 rate(dns_client_tcp_pool_exhaustions_total[5m])
+rate(dns_client_udp_socket_resource_errors_total[5m])
+increase(dns_client_udp_socket_retry_failures_total[5m])
 ```
 
 ## Usage
@@ -469,8 +549,8 @@ to 0 to disable retries. Once a send starts, the client never replays it
 for a socket resource error. This policy applies to raw and typed unicast
 UDP queries only.
 
-Generated IDs are randomized.
-Concurrent explicit requests with the same ID return `error.TransactionInUse`.
+Generated IDs are randomized. Concurrent explicit requests with the same ID
+return `error.TransactionInUse`.
 Raw `query` exposes the DNS flags and response code. Typed lookups retry truncated
 UDP answers over TCP on the same port, follow CNAMEs within the answer section,
 and return errors such as `NameError`, `ServerFailure` and `Refused`. A successful

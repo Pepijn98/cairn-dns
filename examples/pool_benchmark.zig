@@ -36,8 +36,9 @@ const Worker = struct {
     }
 };
 
-fn trial(allocator: std.mem.Allocator, handler: dns.Handler, out: *std.Io.Writer, callers: usize, every: usize, limit: u16) !void {
-    var server = dns.Server.init(allocator, .{ .port = 0 }, handler);
+fn trial(allocator: std.mem.Allocator, handler: dns.Handler, out: *std.Io.Writer, callers: usize, every: usize, limit: u16, samples: []u64) !dns.ClientStats {
+    // The local stress run exceeds the default server rate limit.
+    var server = dns.Server.init(allocator, .{ .port = 0, .max_udp_requests_per_second = @max(1000, samples.len) }, handler);
     defer server.deinit();
     try server.start();
     const client = try dns.Client.connect(allocator, .{
@@ -45,7 +46,6 @@ fn trial(allocator: std.mem.Allocator, handler: dns.Handler, out: *std.Io.Writer
         .tcp_pool = .{ .enabled = limit != 0, .max_connections = limit },
     });
     defer client.deinit();
-    var samples: [800]u64 = undefined;
     var batch = Batch{ .client = client, .every = every };
     var workers: [4]Worker = undefined;
     var threads: [4]std.Thread = undefined;
@@ -66,6 +66,8 @@ fn trial(allocator: std.mem.Allocator, handler: dns.Handler, out: *std.Io.Writer
     for (threads[0..started]) |t| t.join();
     started = 0;
     const duration = timer.read();
+    const s = client.stats();
+    errdefer reportFailure(s);
     for (workers[0..callers], 1..) |w, index| {
         if (w.failure) |err| {
             std.debug.print("Pool benchmark failed with {s} (callers={d}, fallback={d}%, cap={d}, worker={d}, query={d})\n", .{
@@ -75,35 +77,70 @@ fn trial(allocator: std.mem.Allocator, handler: dns.Handler, out: *std.Io.Writer
         }
     }
 
-    const s = client.stats();
     if (s.outcomes.ok != samples.len or s.tcp_fallback.ok != samples.len / every or
         s.udp.sent != samples.len or s.tcp.sent != samples.len / every) return error.UnexpectedTraffic;
     if (limit != 0 and (s.pool.created > limit or s.pool.hits + s.pool.misses != s.tcp.sent))
         return error.UnexpectedPoolStats;
-    std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
-    const qps = @as(f64, samples.len) * std.time.ns_per_s / @as(f64, @floatFromInt(duration));
+    std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+    const qps = @as(f64, @floatFromInt(samples.len)) * std.time.ns_per_s / @as(f64, @floatFromInt(duration));
     try out.print("{d:7} {d:8}% {d:5} {d:9.1} {d:8.3} {d:8.3} {d:8.3} {d:8} {d:7} {d:7}\n", .{
         callers,
         100 / every,
         limit,
         qps,
-        percentileMs(&samples, 50),
-        percentileMs(&samples, 95),
-        percentileMs(&samples, 99),
+        percentileMs(samples, 50),
+        percentileMs(samples, 95),
+        percentileMs(samples, 99),
         s.tcp_connect.ok,
         s.pool.hits,
         s.pool.exhaustions,
     });
     try out.flush();
+    return s;
+}
+
+pub fn reportFailure(s: dns.ClientStats) void {
+    std.debug.print("UDP sent={d} received={d} setup resource errors={d} retries={d} recovered={d} retry failures={d} TCP sent={d} fallbacks={d}\n", .{
+        s.udp.sent,              s.udp.received,              s.udp_socket_resource_errors, s.udp_socket_retries,
+        s.udp_socket_recoveries, s.udp_socket_retry_failures, s.tcp.sent,                   s.tcp_fallbacks,
+    });
+}
+
+pub fn printHealth(out: *std.Io.Writer, s: dns.ClientStats) !void {
+    try out.print("UDP setup   Resource errors {d}   Retries {d}   Recovered {d}   Retry failures {d}", .{
+        s.udp_socket_resource_errors, s.udp_socket_retries, s.udp_socket_recoveries, s.udp_socket_retry_failures,
+    });
+    if (s.udp_socket_recoveries != 0 or s.udp_socket_retry_failures != 0)
+        try out.print("   Recovery {d:.1}%", .{s.udpSocketRecoveryPercent()});
+    try out.writeByte('\n');
+}
+
+const header = "Callers  Fallback   Cap       QPS   p50 ms   p95 ms   p99 ms  Connects    Hits   Waits\n";
+
+pub fn stress(allocator: std.mem.Allocator, handler: dns.Handler, out: *std.Io.Writer) !void {
+    const samples = try allocator.alloc(u64, 1_000_000);
+    defer allocator.free(samples);
+    try out.writeAll(header);
+    try out.flush();
+    const s = try trial(allocator, handler, out, 4, 10, 1, samples);
+    try out.print("Completed {d}   OK {d}   UDP sends {d}   TCP fallbacks {d}   Timeouts {d}   Failed {d}\n", .{
+        s.completed(), s.outcomes.ok, s.udp.sent, s.tcp_fallback.ok, s.outcomes.timeout, s.outcomes.failed,
+    });
+    try printHealth(out, s);
+    try out.flush();
+    if (s.completed() != samples.len or s.queries != samples.len or s.in_flight != 0 or
+        s.udp_socket_retry_failures != 0 or s.udp_socket_resource_errors != s.udp_socket_retries or
+        s.udp_socket_recoveries > s.udp_socket_retries) return error.UnexpectedRetryStats;
 }
 
 pub fn run(allocator: std.mem.Allocator, handler: dns.Handler, out: *std.Io.Writer) !void {
-    try out.writeAll("Callers  Fallback   Cap       QPS   p50 ms   p95 ms   p99 ms  Connects    Hits   Waits\n");
+    var samples: [800]u64 = undefined;
+    try out.writeAll(header);
     for ([_]usize{ 1, 4 }) |callers| {
         for ([_]usize{ 100, 10, 1 }) |every| {
             for ([_]u16{ 0, 1, 4 }) |limit| {
                 if (callers == 1 and limit == 1) continue;
-                try trial(allocator, handler, out, callers, every, limit);
+                _ = try trial(allocator, handler, out, callers, every, limit, &samples);
             }
         }
     }

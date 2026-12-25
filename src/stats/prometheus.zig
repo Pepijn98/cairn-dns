@@ -57,7 +57,10 @@ pub fn writeSnapshot(self: *const stats.Snapshot, w: *std.Io.Writer) std.Io.Writ
     inline for (.{ "in_flight", "peak_in_flight" }) |name| {
         try w.print("# TYPE dns_client_" ++ name ++ " gauge\ndns_client_" ++ name ++ " {d}\n", .{@field(self, name)});
     }
-    inline for (.{ "truncated_responses", "udp_truncated_responses", "tcp_fallbacks", "multicast_duplicates" }) |name| {
+    inline for (.{
+        "truncated_responses",        "udp_truncated_responses", "tcp_fallbacks",         "multicast_duplicates",
+        "udp_socket_resource_errors", "udp_socket_retries",      "udp_socket_recoveries", "udp_socket_retry_failures",
+    }) |name| {
         try w.print("# TYPE dns_client_" ++ name ++ "_total counter\ndns_client_" ++ name ++ "_total {d}\n", .{@field(self, name)});
     }
     inline for (std.meta.fields(stats.Traffic)) |field| {
