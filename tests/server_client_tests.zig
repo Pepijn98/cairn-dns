@@ -179,17 +179,69 @@ test "TCP connect reports refusal from a bound port without a listener" {
     try posix.bind(sock, &addr.any, addr.getOsSockLen());
     addr.setPort(try dns.net.localPort(sock));
 
-    // Keep the port reserved throughout both attempts.
+    // A client is never returned, but both attempts remain observable.
+    var monitor = dns.TcpConnectMonitor{};
+    try testing.expectEqual(0, monitor.stats().completed());
     try testing.expectError(error.Timeout, dns.Client.connect(testing.allocator, .{
         .server = addr,
         .transport = .tcp,
         .default_timeout_ms = 0,
+        .tcp_connect_monitor = &monitor,
     }));
+    const first = monitor.stats();
+    try testing.expectEqual(1, first.timeout);
     try testing.expectError(error.NetworkError, dns.Client.connect(testing.allocator, .{
         .server = addr,
         .transport = .tcp,
         .default_timeout_ms = 5000,
+        .tcp_connect_monitor = &monitor,
     }));
+    const totals = monitor.stats();
+    try testing.expectEqual(1, first.completed());
+    try testing.expectEqual(2, totals.completed());
+    try testing.expectEqual(0, totals.ok);
+    try testing.expectEqual(1, totals.timeout);
+    try testing.expectEqual(1, totals.failed);
+    var writer = std.Io.Writer.Allocating.init(testing.allocator);
+    defer writer.deinit();
+    try monitor.writePrometheus(&writer.writer);
+    for ([_][]const u8{
+        "dns_client_tcp_connect_completed_total{outcome=\"timeout\"} 1\n",
+        "dns_client_tcp_connect_completed_total{outcome=\"failed\"} 1\n",
+        "dns_client_tcp_connect_duration_seconds_count 2\n",
+    }) |line| try testing.expect(std.mem.indexOf(u8, writer.written(), line) != null);
+}
+
+test "direct TCP connects contribute once per connection and never per query" {
+    var mock = MockServer{};
+    var server = dns.Server.init(testing.allocator, .{ .port = 0, .udp = false }, dns.Handler.init(&mock, MockServer.handle));
+    defer server.deinit();
+    try server.start();
+    var monitor = dns.TcpConnectMonitor{};
+    for (0..2) |_| {
+        const c = try dns.Client.connect(testing.allocator, .{
+            .server = try std.net.Address.parseIp("127.0.0.1", server.tcp_port.?),
+            .transport = .tcp,
+            .tcp_connect_monitor = &monitor,
+        });
+        defer c.deinit();
+        const initial = c.stats();
+        try testing.expectEqual(1, initial.tcp_connect.ok);
+        try testing.expectEqual(0, initial.queries);
+        for (0..2) |_| {
+            var reply = try c.query("test.local", .a, .{});
+            defer reply.deinit();
+        }
+        const now = c.stats();
+        try testing.expectEqual(2, now.completed());
+        try testing.expectEqualDeep(initial.tcp_connect, now.tcp_connect);
+        try testing.expectEqual(0, now.tcp_fallback.completed());
+        try testing.expectEqual(0.0, now.udpTruncationPercent());
+    }
+    const totals = monitor.stats();
+    try testing.expectEqual(2, totals.ok);
+    try testing.expectEqual(2, totals.latency.count);
+    try testing.expectEqual(100.0, totals.successPercent());
 }
 
 test "TCP AAAA lookup" {
@@ -330,10 +382,96 @@ test "UDP truncation sets TC flag and handler error returns SERVFAIL" {
     try testing.expectEqual(1, stats.tcp.sent);
     try testing.expectEqual(1, stats.tcp.received);
     try testing.expectEqual(2, stats.truncated_responses);
+    try testing.expectEqual(2, stats.udp_truncated_responses);
+    try testing.expectEqual(50.0, stats.udpTruncationPercent());
+    try testing.expectEqual(1, stats.tcp_connect.ok);
+    try testing.expectEqual(1, stats.tcp_connect.completed());
+    try testing.expectEqual(1, stats.tcp_fallback.ok);
+    try testing.expectEqual(1, stats.tcp_fallback.completed());
+    try testing.expectEqual(100.0, stats.tcp_fallback.successPercent());
+    try testing.expect(stats.tcp_connect.latency.sum_ns <= stats.tcp_fallback.latency.sum_ns);
+    try testing.expect(stats.tcp_fallback.latency.sum_ns <= stats.latency.max_ns);
     try testing.expectEqual(3, stats.responsesFor(.no_error));
     try testing.expectEqual(2, stats.responsesFor(.server_failure));
     try testing.expectEqual(2, tcp_client.stats().queries);
     try testing.expectEqual(0, tcp_client.stats().tcp_fallbacks);
+}
+
+test "a refused fallback counts against both TCP phases without a TCP send" {
+    const posix = std.posix;
+    var mock = MockServer{ .mode = .large };
+    var server = dns.Server.init(testing.allocator, .{ .tcp = false }, dns.Handler.init(&mock, MockServer.handle));
+    defer server.deinit();
+
+    // Reserve TCP without listening. Use the same port for the UDP responder,
+    // allowing for independent Windows port exclusions on both transports.
+    for (0..32) |_| {
+        const sock = try posix.socket(posix.AF.INET, posix.SOCK.STREAM, posix.IPPROTO.TCP);
+        defer dns.net.closeSocket(sock);
+        server.config.port = std.crypto.random.intRangeAtMost(u16, 49152, 65535);
+        const addr = try std.net.Address.parseIp("127.0.0.1", server.config.port);
+        posix.bind(sock, &addr.any, addr.getOsSockLen()) catch |err| switch (err) {
+            error.AddressInUse, error.AccessDenied => continue,
+            else => return err,
+        };
+        server.start() catch |err| switch (err) {
+            error.AddressInUse, error.AccessDenied => continue,
+            else => return err,
+        };
+        const c = try dns.Client.createUdp(testing.allocator, addr, 5000, false);
+        defer c.deinit();
+        try testing.expectError(error.NetworkError, c.lookupA("big.example", 80));
+        const stats = c.stats();
+        try testing.expectEqual(1, stats.tcp_connect.failed);
+        try testing.expectEqual(1, stats.tcp_connect.completed());
+        try testing.expectEqual(1, stats.tcp_fallback.failed);
+        try testing.expectEqual(1, stats.tcp_fallback.completed());
+        try testing.expectEqual(1, stats.tcp_fallbacks);
+        try testing.expectEqual(0, stats.tcp.sent);
+        try testing.expectEqual(1, stats.outcomes.failed);
+        try testing.expectEqual(100.0, stats.udpTruncationPercent());
+        return;
+    }
+    return error.NoAvailablePort;
+}
+
+test "UDP truncation excludes ignored packets and truncated TCP replies" {
+    const Handler = struct {
+        fn handle(_: *@This(), _: std.mem.Allocator, q: dns.Message, ctx: dns.RequestContext) !dns.Message {
+            const name = q.questions[0].name;
+            var reply = dns.server.errorResponse(q, .no_error);
+            if (dns.protocol.namesEqual(name, "normal.test")) return reply;
+            if (dns.protocol.namesEqual(name, "wrong.test")) reply.header.id ^= 1;
+            if (ctx.transport == .tcp and dns.protocol.namesEqual(name, "fail.test"))
+                return dns.server.errorResponse(q, .server_failure);
+            reply.header.options.tc = true;
+            return reply;
+        }
+    };
+    var handler = Handler{};
+    var server = dns.Server.init(testing.allocator, .{ .port = 0 }, dns.Handler.init(&handler, Handler.handle));
+    defer server.deinit();
+    try server.start();
+    const c = try dns.Client.connectIp(testing.allocator, "127.0.0.1", server.udp_port.?, .udp);
+    defer c.deinit();
+    try testing.expectError(error.Timeout, c.query("wrong.test", .a, .{ .timeout_ms = 150 }));
+    try testing.expectEqual(0.0, c.stats().udpTruncationPercent());
+    var reply = try c.query("normal.test", .a, .{});
+    defer reply.deinit();
+    try testing.expectError(error.TruncatedResponse, c.lookupA("twice.test", 80));
+    try testing.expectError(error.ServerFailure, c.lookupA("fail.test", 80));
+    const stats = c.stats();
+    try testing.expectEqual(4, stats.udp.received);
+    try testing.expectEqual(1, stats.udp.ignored);
+    try testing.expectEqual(3, stats.truncated_responses);
+    try testing.expectEqual(2, stats.udp_truncated_responses);
+    try testing.expectApproxEqAbs(200.0 / 3.0, stats.udpTruncationPercent(), 0.0001);
+    try testing.expectEqual(2, stats.tcp_connect.ok);
+    try testing.expectEqual(2, stats.tcp_fallback.failed);
+    try testing.expectEqual(2, stats.tcp_fallback.completed());
+    try testing.expectEqual(1, stats.outcomes.truncated);
+    try testing.expectEqual(1, stats.outcomes.dns_error);
+    try testing.expectEqual(4, stats.completed());
 }
 
 test "Concurrent multi-threaded TCP queries" {
@@ -679,6 +817,11 @@ test "cancelAll propagates into an active TCP fallback and stop joins cooperativ
     const t = try std.Thread.spawn(.{}, Worker.run, .{ c, &done, &cancelled });
     defer t.join();
     try handler.entered.timedWait(2 * std.time.ns_per_s);
+    const during = c.stats();
+    try testing.expectEqual(1, during.in_flight);
+    try testing.expectEqual(1, during.tcp_connect.ok);
+    try testing.expectEqual(1, during.tcp_fallbacks);
+    try testing.expectEqual(0, during.tcp_fallback.completed());
     c.cancelAll();
     try done.timedWait(std.time.ns_per_s);
     try testing.expect(cancelled);
@@ -686,6 +829,10 @@ test "cancelAll propagates into an active TCP fallback and stop joins cooperativ
     try testing.expectEqual(1, stats.queries);
     try testing.expectEqual(1, stats.tcp_fallbacks);
     try testing.expectEqual(1, stats.tcp.sent);
+    try testing.expectEqual(1, stats.tcp_fallback.cancelled);
+    try testing.expectEqual(0, stats.tcp_fallback.failed);
+    try testing.expectEqual(1, stats.tcp_fallback.completed());
+    try testing.expectEqualDeep(during.tcp_connect, stats.tcp_connect);
     try testing.expectEqual(1, stats.outcomes.cancelled);
     try testing.expectEqual(0, stats.in_flight);
     // A new request on the same client uses the next generation.
@@ -695,6 +842,25 @@ test "cancelAll propagates into an active TCP fallback and stop joins cooperativ
     server.stop();
     try testing.expect(handler.stopped.load(.acquire));
     try testing.expectEqual(@as(usize, 0), server.tcpWorkerCount());
+}
+
+test "a TCP response timeout is a fallback timeout, not a connection timeout" {
+    var handler = CooperativeHandler{ .fallback = true };
+    var server = dns.Server.init(testing.allocator, .{ .port = 0 }, dns.Handler.init(&handler, CooperativeHandler.handle));
+    defer server.deinit();
+    try server.start();
+    const c = try dns.Client.createUdp(testing.allocator, try std.net.Address.parseIp("127.0.0.1", server.udp_port.?), 500, false);
+    defer c.deinit();
+    try testing.expectError(error.Timeout, c.lookupA("test.local", 80));
+    const stats = c.stats();
+    try testing.expect(handler.entered.isSet());
+    try testing.expectEqual(1, stats.outcomes.timeout);
+    try testing.expectEqual(1, stats.tcp_connect.ok);
+    try testing.expectEqual(0, stats.tcp_connect.timeout);
+    try testing.expectEqual(1, stats.tcp_fallback.timeout);
+    try testing.expectEqual(1, stats.tcp_fallback.completed());
+    try testing.expectEqual(0, stats.tcp_fallback.failed);
+    try testing.expectEqual(0.0, stats.tcp_fallback.successPercent());
 }
 
 test "shutdown signals cooperative UDP handlers" {
@@ -744,6 +910,47 @@ test "raw and parsed statistics count exact DNS bytes and survive client teardow
         try testing.expectEqual(100.0, snapshot.successPercent());
         try testing.expect(snapshot.latency.min_ns <= snapshot.latency.max_ns);
     }
+}
+
+test "TCP histograms, disjoint outcomes and UDP truncation ratio export independently" {
+    var sample = dns.ClientStats{};
+    try testing.expectEqual(0.0, sample.udpTruncationPercent());
+    try testing.expectEqual(0.0, sample.tcp_fallback.successPercent());
+    try testing.expectEqual(0.0, sample.tcp_connect.latency.percentileMs(99));
+    sample.udp = .{ .received = 5, .ignored = 1 };
+    sample.udp_truncated_responses = 2;
+    sample.tcp_fallbacks = 2;
+    sample.tcp_connect.ok = 2;
+    sample.tcp_connect.latency = .{ .count = 2, .sum_ns = 120_000, .max_ns = 80_000 };
+    sample.tcp_connect.latency.buckets[0] = 1;
+    sample.tcp_connect.latency.buckets[1] = 1;
+    sample.tcp_fallback.ok = 1;
+    sample.tcp_fallback.timeout = 1;
+    sample.tcp_fallback.latency = .{ .count = 2, .sum_ns = 3_000_000, .max_ns = 2_000_000 };
+    sample.tcp_fallback.latency.buckets[4] = 1;
+    sample.tcp_fallback.latency.buckets[5] = 1;
+    try testing.expectEqual(0.08, sample.tcp_connect.latency.percentileMs(95));
+    try testing.expectEqual(2.0, sample.tcp_fallback.latency.percentileMs(99));
+    try testing.expectEqual(50.0, sample.tcp_fallback.successPercent());
+
+    var writer = std.Io.Writer.Allocating.init(testing.allocator);
+    defer writer.deinit();
+    try sample.writePrometheus(&writer.writer);
+    for ([_][]const u8{
+        "dns_client_udp_truncated_responses_total 2\n",
+        "dns_client_udp_truncation_ratio 0.5\n",
+        "dns_client_tcp_fallbacks_total 2\n",
+        "dns_client_tcp_connect_completed_total{outcome=\"ok\"} 2\n",
+        "dns_client_tcp_connect_duration_seconds_bucket{le=\"0.0001\"} 2\n",
+        "dns_client_tcp_connect_duration_seconds_count 2\n",
+        "dns_client_tcp_fallback_completed_total{outcome=\"ok\"} 1\n",
+        "dns_client_tcp_fallback_completed_total{outcome=\"timeout\"} 1\n",
+        "dns_client_tcp_fallback_duration_seconds_bucket{le=\"0.001\"} 1\n",
+        "dns_client_tcp_fallback_duration_seconds_bucket{le=\"+Inf\"} 2\n",
+        "dns_client_tcp_fallback_duration_seconds_sum 0.003\n",
+        "dns_client_tcp_fallback_duration_seconds_count 2\n",
+        "dns_client_query_duration_seconds_count 0\n",
+    }) |line| try testing.expectEqual(1, std.mem.count(u8, writer.written(), line));
 }
 
 test "snapshot percentiles, rates and cumulative Prometheus histogram" {

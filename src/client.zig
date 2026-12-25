@@ -40,6 +40,9 @@ pub const Config = struct {
     transport: Transport = .udp,
     default_timeout_ms: u64 = 30_000,
     srv_policy: srv.Policy = .{},
+    /// Shared totals for direct TCP attempts, including failed connects.
+    /// Borrowed for the duration of connect() only.
+    tcp_connect_monitor: ?*metrics.TcpConnectMonitor = null,
 };
 
 /// Shared across each lookup, follow-up query and cooperative connector.
@@ -135,15 +138,29 @@ pub const Client = struct {
         return connectWithDeadline(allocator, config, net.Deadline.init(config.default_timeout_ms), null);
     }
 
+    fn openTcp(server: std.net.Address, deadline: net.Deadline) Error!posix.socket_t {
+        const sock = posix.socket(server.any.family, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, posix.IPPROTO.TCP) catch return error.SocketError;
+        errdefer net.closeSocket(sock);
+        net.setKeepAlive(sock);
+        connectTcpUntil(sock, server, deadline) catch |err| return ioError(err);
+        return sock;
+    }
+
     fn connectWithDeadline(allocator: Allocator, config: Config, deadline: net.Deadline, fallback_parent: ?*Client) Error!*Client {
         const client = try switch (config.transport) {
             .udp => createUdp(allocator, config.server, config.default_timeout_ms, false),
             .tcp => blk: {
-                const sock = posix.socket(config.server.any.family, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, posix.IPPROTO.TCP) catch return error.SocketError;
+                const start = std.time.Instant.now() catch unreachable;
+                const result = openTcp(config.server, deadline);
+                const sample = metrics.TcpSample.connection(start, if (result) |_| null else |err| err);
+                if (config.tcp_connect_monitor) |monitor| monitor.record(sample);
+                if (fallback_parent) |parent| parent.meter().recordConnect(sample);
+
+                const sock = try result;
                 errdefer net.closeSocket(sock);
-                net.setKeepAlive(sock);
-                connectTcpUntil(sock, config.server, deadline) catch |err| return ioError(err);
-                break :blk initWithSocket(allocator, sock, config.server, .tcp, config.default_timeout_ms, false, fallback_parent);
+                const tcp = try initWithSocket(allocator, sock, config.server, .tcp, config.default_timeout_ms, false, fallback_parent);
+                if (fallback_parent == null) tcp.meter().recordConnect(sample);
+                break :blk tcp;
             },
         };
         client.srv_policy = config.srv_policy;
@@ -602,7 +619,7 @@ pub const Client = struct {
     }
 
     fn lookupUntil(self: *Client, host: protocol.Name, kind: protocol.RecordType, op: Operation) Error!protocol.Parsed(protocol.Message) {
-        const request = self.meter().begin(kind);
+        var request = self.meter().begin(kind);
         errdefer |err| request.fail(err);
         try op.check();
         const deadline = op.deadline;
@@ -610,7 +627,7 @@ pub const Client = struct {
         if (resp.value.header.options.tc and self.transport == .udp and !self.is_multicast) {
             resp.deinit();
             try op.check();
-            self.meter().fallback();
+            request.startFallback();
             const tcp = try connectWithDeadline(self.allocator, .{ .server = self.server, .transport = .tcp, .default_timeout_ms = deadline.milliseconds() }, deadline, self);
             defer tcp.deinit();
             resp = try tcp.queryMessage(host, kind, .{ .operation = op });

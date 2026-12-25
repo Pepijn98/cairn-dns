@@ -81,6 +81,9 @@ test "queryMulticast sends ID=0 without RD and collects multiple responses" {
     try testing.expectEqual(2, stats.mdns.received);
     try testing.expectEqual(2, stats.responsesFor(.no_error));
     try testing.expectEqual(0, stats.udp.sent);
+    try testing.expectEqual(0.0, stats.udpTruncationPercent());
+    try testing.expectEqual(0, stats.tcp_connect.completed());
+    try testing.expectEqual(0, stats.tcp_fallback.completed());
 }
 
 test "MulticastClient query uses non-zero ID and rd=false" {

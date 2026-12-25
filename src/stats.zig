@@ -49,7 +49,7 @@ fn ratio(numerator: u64, denominator: u64) f64 {
     return @as(f64, @floatFromInt(numerator)) / @as(f64, @floatFromInt(denominator));
 }
 
-/// Duration of a complete logical request, including unsuccessful requests.
+/// Duration of a query or a TCP phase, including unsuccessful attempts.
 pub const Latency = struct {
     pub const bounds_us = [_]u64{
         50,      100,     250,     500,       1_000,     2_500,     5_000,      10_000,     25_000, 50_000,
@@ -91,6 +91,94 @@ pub const Latency = struct {
     }
 };
 
+const TcpOutcome = enum { ok, failed, timeout, cancelled };
+
+/// A completed TCP connection attempt or UDP-to-TCP retry.
+pub const TcpSample = struct {
+    outcome: TcpOutcome,
+    ns: u64,
+
+    pub fn connection(start: std.time.Instant, err: ?anyerror) TcpSample {
+        return .{
+            .ns = elapsed(start, std.time.Instant.now() catch unreachable),
+            .outcome = if (err) |e| switch (e) {
+                error.Timeout => .timeout,
+                error.Cancelled => .cancelled,
+                else => .failed,
+            } else .ok,
+        };
+    }
+};
+
+/// Disjoint outcomes. Each completion adds one latency observation.
+pub const TcpStats = struct {
+    ok: u64 = 0,
+    failed: u64 = 0,
+    timeout: u64 = 0,
+    cancelled: u64 = 0,
+    latency: Latency = .{},
+
+    fn record(self: *TcpStats, sample: TcpSample) void {
+        self.latency.observe(sample.ns);
+        switch (sample.outcome) {
+            inline else => |o| @field(self, @tagName(o)) +|= 1,
+        }
+    }
+
+    pub fn completed(self: *const TcpStats) u64 {
+        return self.latency.count;
+    }
+
+    pub fn successPercent(self: *const TcpStats) f64 {
+        return 100 * ratio(self.ok, self.completed());
+    }
+
+    fn writePhase(self: *const TcpStats, w: *std.Io.Writer, comptime prefix: []const u8) std.Io.Writer.Error!void {
+        const metric = prefix ++ "_completed_total";
+        try w.writeAll("# TYPE " ++ metric ++ " counter\n");
+        inline for (std.meta.fields(TcpOutcome)) |field| {
+            try w.print(metric ++ "{{outcome=\"{s}\"}} {d}\n", .{ field.name, @field(self, field.name) });
+        }
+        try writeHistogram(w, prefix ++ "_duration_seconds", &self.latency);
+    }
+};
+
+/// Optional shared totals for direct connects, including attempts that
+/// return an error before a Client exists. Never retained by a Client.
+pub const TcpConnectMonitor = struct {
+    mutex: std.Thread.Mutex = .{},
+    value: TcpStats = .{},
+
+    pub fn record(self: *TcpConnectMonitor, sample: TcpSample) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.value.record(sample);
+    }
+
+    pub fn stats(self: *TcpConnectMonitor) TcpStats {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.value;
+    }
+
+    pub fn writePrometheus(self: *TcpConnectMonitor, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const snapshot = self.stats();
+        try snapshot.writePhase(w, "dns_client_tcp_connect");
+    }
+};
+
+fn writeHistogram(w: *std.Io.Writer, comptime duration: []const u8, latency: *const Latency) std.Io.Writer.Error!void {
+    try w.writeAll("# TYPE " ++ duration ++ " histogram\n");
+    var cumulative: u64 = 0;
+    for (Latency.bounds_us, 0..) |us, index| {
+        cumulative +|= latency.buckets[index];
+        try w.print(duration ++ "_bucket{{le=\"{d}\"}} {d}\n", .{ ratio(us, std.time.us_per_s), cumulative });
+    }
+    try w.print(duration ++ "_bucket{{le=\"+Inf\"}} {d}\n", .{latency.count});
+    try w.print(duration ++ "_sum {d}\n", .{ratio(latency.sum_ns, std.time.ns_per_s)});
+    try w.print(duration ++ "_count {d}\n", .{latency.count});
+}
+
 /// A self-contained, point-in-time copy of one client's lifetime statistics.
 /// No domain names, addresses, payloads or client pointers are retained.
 pub const Snapshot = struct {
@@ -106,8 +194,20 @@ pub const Snapshot = struct {
     mdns: Traffic = .{},
     rcodes: [16]u64 = @splat(0),
     truncated_responses: u64 = 0,
+    udp_truncated_responses: u64 = 0,
+    tcp_connect: TcpStats = .{},
     tcp_fallbacks: u64 = 0,
+    tcp_fallback: TcpStats = .{},
     multicast_duplicates: u64 = 0,
+
+    /// Includes raw queries. Ignores unmatched datagrams, TCP and multicast.
+    pub fn udpTruncationPercent(self: *const Snapshot) f64 {
+        return 100 * self.udpTruncationRatio();
+    }
+
+    fn udpTruncationRatio(self: *const Snapshot) f64 {
+        return ratio(self.udp_truncated_responses, self.udp.received -| self.udp.ignored);
+    }
 
     pub fn responsesFor(self: *const Snapshot, code: protocol.Rcode) u64 {
         return self.rcodes[@intFromEnum(code)];
@@ -153,7 +253,7 @@ pub const Snapshot = struct {
         inline for (.{ "in_flight", "peak_in_flight" }) |name| {
             try w.print("# TYPE dns_client_" ++ name ++ " gauge\ndns_client_" ++ name ++ " {d}\n", .{@field(self, name)});
         }
-        inline for (.{ "truncated_responses", "tcp_fallbacks", "multicast_duplicates" }) |name| {
+        inline for (.{ "truncated_responses", "udp_truncated_responses", "tcp_fallbacks", "multicast_duplicates" }) |name| {
             try w.print("# TYPE dns_client_" ++ name ++ "_total counter\ndns_client_" ++ name ++ "_total {d}\n", .{@field(self, name)});
         }
         inline for (std.meta.fields(Traffic)) |field| {
@@ -174,16 +274,11 @@ pub const Snapshot = struct {
         for (codes, self.rcodes) |code, n| {
             try w.print("dns_client_responses_total{{rcode=\"{s}\"}} {d}\n", .{ code, n });
         }
-        const duration = "dns_client_query_duration_seconds";
-        try w.writeAll("# TYPE " ++ duration ++ " histogram\n");
-        var cumulative: u64 = 0;
-        for (Latency.bounds_us, 0..) |us, index| {
-            cumulative +|= self.latency.buckets[index];
-            try w.print(duration ++ "_bucket{{le=\"{d}\"}} {d}\n", .{ ratio(us, std.time.us_per_s), cumulative });
-        }
-        try w.print(duration ++ "_bucket{{le=\"+Inf\"}} {d}\n", .{self.completed()});
-        try w.print(duration ++ "_sum {d}\n", .{ratio(self.latency.sum_ns, std.time.ns_per_s)});
-        try w.print(duration ++ "_count {d}\n", .{self.completed()});
+        try w.writeAll("# TYPE dns_client_udp_truncation_ratio gauge\n");
+        try w.print("dns_client_udp_truncation_ratio {d}\n", .{self.udpTruncationRatio()});
+        try writeHistogram(w, "dns_client_query_duration_seconds", &self.latency);
+        try self.tcp_connect.writePhase(w, "dns_client_tcp_connect");
+        try self.tcp_fallback.writePhase(w, "dns_client_tcp_fallback");
     }
 };
 
@@ -246,13 +341,16 @@ pub const Store = struct {
         }
         const flags = options(packet);
         self.value.rcodes[@intFromEnum(flags.rcode)] +|= 1;
-        if (flags.tc) self.value.truncated_responses +|= 1;
+        if (flags.tc) {
+            self.value.truncated_responses +|= 1;
+            if (transport == .udp) self.value.udp_truncated_responses +|= 1;
+        }
     }
 
-    pub fn fallback(self: *Store) void {
+    pub fn recordConnect(self: *Store, sample: TcpSample) void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        self.value.tcp_fallbacks +|= 1;
+        self.value.tcp_connect.record(sample);
     }
 
     pub fn duplicate(self: *Store) void {
@@ -275,14 +373,35 @@ const Outcome = std.meta.FieldEnum(Outcomes);
 pub const Request = struct {
     store: *Store,
     start: std.time.Instant,
+    fallback_start: ?std.time.Instant = null,
+
+    pub fn startFallback(self: *Request) void {
+        self.store.mutex.lock();
+        defer self.store.mutex.unlock();
+        self.store.value.tcp_fallbacks +|= 1;
+        self.fallback_start = std.time.Instant.now() catch unreachable;
+    }
 
     pub fn finish(self: Request, outcome: Outcome) void {
-        const ns = elapsed(self.start, std.time.Instant.now() catch unreachable);
+        const end = std.time.Instant.now() catch unreachable;
+        const ns = elapsed(self.start, end);
         self.store.mutex.lock();
         defer self.store.mutex.unlock();
         const value = &self.store.value;
         value.in_flight -= 1;
         value.latency.observe(ns);
+        // Keep the retry and its logical query consistent in concurrent snapshots.
+        if (self.fallback_start) |start| {
+            value.tcp_fallback.record(.{
+                .ns = elapsed(start, end),
+                .outcome = switch (outcome) {
+                    .ok => .ok,
+                    .timeout => .timeout,
+                    .cancelled => .cancelled,
+                    else => .failed,
+                },
+            });
+        }
         switch (outcome) {
             inline else => |o| @field(value.outcomes, @tagName(o)) +|= 1,
         }

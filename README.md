@@ -78,9 +78,10 @@ commands above do not require the continuous engine or any running DNS service.
 ## Monitoring a client
 
 Run [the loopback demo](examples/stats.zig) to see a table update every ten
-queries. It deliberately includes five missing names and five UDP replies
-that require TCP fallback. The sample uses no external resolver. For a
-comparison without pauses, see [DNS lookup stats](#dns-lookup-stats).
+queries, followed by TCP setup and fallback timings. Five of the 50 queries
+ask for a missing name. Five replies are truncated, so the UDP truncation
+rate is 10% and the client retries five times over TCP. See
+[DNS lookup stats](#dns-lookup-stats) for a comparison without pauses.
 
 ```sh
 zig build stats
@@ -113,6 +114,9 @@ std.debug.print("{d:.1} queries/s, p99 {d:.3} ms, {d} NXDOMAIN\n", .{
 | `latency` | Lifetime min, max and sum in nanoseconds, plus `meanMs()` and `percentileMs(95)`. Includes failures, fallback and time spent collecting multicast responses. Percentiles use histogram upper bounds capped at the observed maximum. |
 | `udp`, `tcp`, `mdns` | Complete sends, received messages, ignored messages and DNS payload bytes. Receive totals include unmatched packets. TCP framing and network headers are excluded. |
 | `responsesFor(code)`, `truncated_responses` | Matched response headers before typed lookup processing. Each matched packet counts once even when several multicast queries share it. |
+| `udp_truncated_responses`, `udpTruncationPercent()` | Matched unicast UDP replies with TC set, as a count and percentage of matched UDP replies. Includes raw queries. Ignores unmatched packets, TCP and multicast. |
+| `tcp_connect` | TCP socket setup and connection establishment, ending before reader startup. Includes the initial direct connection or each fallback connection on a UDP client. |
+| `tcp_fallback` | TCP retries from the decision to retry through connection, response, cleanup and typed lookup validation. Excludes the original UDP exchange. |
 | `tcp_fallbacks`, `multicast_duplicates` | TCP retries started and duplicate replies suppressed per multicast collection. |
 
 A successful UDP-to-TCP retry contributes **one successful query and two
@@ -121,16 +125,84 @@ query separately. A query rejected before sending still has an outcome.
 All counters cover one client's lifetime. Only `qpsSince` uses the interval
 between snapshots. Rates and latency summaries return zero without samples.
 
+### TCP connections and fallbacks
+
+Sample output from `zig build stats -Doptimize=ReleaseSafe` on Windows.
+The connection time is included in the fallback time.
+
+```text
+UDP truncated 5/50 (10.0%)
+
+Phase           OK   Failed   Timeout   Cancelled   Mean ms   P95 ms   P99 ms
+TCP connect      5        0         0           0     0.396    0.502    0.502
+TCP fallback     5        0         0           0     0.815    1.031    1.031
+```
+
+Each `dns.TcpStats` snapshot has four mutually exclusive counters. A completed
+attempt increments `ok`, `timeout`, `cancelled` or `failed` (all other errors).
+Each attempt adds one latency sample. Percentiles use the same histogram
+bounds as query latency. For a fallback, `ok` requires
+a complete NOERROR result. For example, a TCP connection that returns SERVFAIL
+increments `tcp_connect.ok` and `tcp_fallback.failed`. A refused connection
+increments both failure counters without sending a TCP query. Raw queries
+can record truncation but never trigger automatic fallback.
+
+```zig
+const s = client.stats();
+std.debug.print("UDP truncated {d:.1}%, connect p95 {d:.3} ms, fallback p99 {d:.3} ms\n", .{
+    s.udpTruncationPercent(),
+    s.tcp_connect.latency.percentileMs(95),
+    s.tcp_fallback.latency.percentileMs(99),
+});
+const pending = s.tcp_fallbacks - s.tcp_fallback.completed();
+std.debug.print("{d} pending retries, {d:.1}% of completed retries succeeded\n", .{
+    pending, s.tcp_fallback.successPercent(),
+});
+```
+
+A failed direct TCP connect returns no client to poll. Share a thread-safe
+`dns.TcpConnectMonitor` across calls to `Client.connect` to count those
+attempts too. The client borrows the monitor only during the connect call.
+Reusing a connection does not add samples. UDP retries stay on the UDP client.
+
+```zig
+// Keep this monitor across attempts. Here addr is a std.net.Address.
+var monitor: dns.TcpConnectMonitor = .{};
+const tcp = dns.Client.connect(allocator, .{
+    .server = addr,
+    .transport = .tcp,
+    .tcp_connect_monitor = &monitor,
+}) catch |err| {
+    const totals = monitor.stats();
+    std.debug.print("{d} TCP failures, {d} timeouts\n", .{ totals.failed, totals.timeout });
+    return err;
+};
+defer tcp.deinit();
+```
+
 ### Prometheus
 
 Pass an existing `*std.Io.Writer` to `try now.writePrometheus(writer)` and
 flush it in your application. Each export describes one client. The library
 opens no monitoring port. The exporter uses fixed labels for query type,
-outcome, transport and response code. Example PromQL for a single target follows.
+outcome, transport and response code.
+
+The `dns_client_tcp_connect` and `dns_client_tcp_fallback` prefixes each expose
+`_completed_total{outcome=...}` counters and a `_duration_seconds` histogram.
+`dns_client_tcp_fallbacks_total` counts starts. The lifetime gauge
+`dns_client_udp_truncation_ratio` ranges from 0 to 1. Use
+`dns_client_udp_truncated_responses_total` for a windowed count.
+`monitor.writePrometheus(writer)` exports just the TCP connect series. Export
+it separately from per-client series to avoid counting the same connect twice.
+
+Example PromQL for a single target follows.
 
 ```promql
 sum(rate(dns_client_queries_total[5m])) by (type)
 histogram_quantile(0.95, sum by (le) (rate(dns_client_query_duration_seconds_bucket[5m])))
+histogram_quantile(0.95, sum by (le) (rate(dns_client_tcp_connect_duration_seconds_bucket[5m])))
+histogram_quantile(0.99, sum by (le) (rate(dns_client_tcp_fallback_duration_seconds_bucket[5m])))
+sum by (outcome) (rate(dns_client_tcp_fallback_completed_total[5m]))
 ```
 
 ## Usage

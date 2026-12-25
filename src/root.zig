@@ -8,6 +8,8 @@ pub const server = @import("server.zig");
 // Top-level re-exports for ergonomic `@import("dns")` usage.
 pub const Client = client.Client;
 pub const ClientStats = @import("stats.zig").Snapshot;
+pub const TcpStats = @import("stats.zig").TcpStats;
+pub const TcpConnectMonitor = @import("stats.zig").TcpConnectMonitor;
 pub const MulticastClient = multicast.MulticastClient;
 pub const Server = server.Server;
 pub const Handler = server.Handler;

@@ -84,8 +84,21 @@ pub fn main() !void {
             stats.query_types.a,                         stats.query_types.aaaa,                              stats.udp.sent, stats.tcp.sent,
             stats.udp.bytes_sent + stats.tcp.bytes_sent, stats.udp.bytes_received + stats.tcp.bytes_received,
         });
+        try out.print("UDP truncated {d}/{d} ({d:.1}%)\n\n", .{
+            stats.udp_truncated_responses, stats.udp.received - stats.udp.ignored, stats.udpTruncationPercent(),
+        });
+        try out.writeAll("Phase           OK   Failed   Timeout   Cancelled   Mean ms   P95 ms   P99 ms\n");
+        try printPhase(out, "TCP connect", &stats.tcp_connect);
+        try printPhase(out, "TCP fallback", &stats.tcp_fallback);
     }
     try out.flush();
+}
+
+fn printPhase(out: *std.Io.Writer, label: []const u8, stats: *const dns.TcpStats) !void {
+    try out.print("{s:<12} {d:5} {d:8} {d:9} {d:11} {d:9.3} {d:8.3} {d:8.3}\n", .{
+        label,                  stats.ok,                       stats.failed,                   stats.timeout, stats.cancelled,
+        stats.latency.meanMs(), stats.latency.percentileMs(95), stats.latency.percentileMs(99),
+    });
 }
 
 fn printSummary(allocator: std.mem.Allocator, port: u16, out: *std.Io.Writer) !void {
