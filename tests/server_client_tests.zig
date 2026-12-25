@@ -171,6 +171,27 @@ test "UDP A lookup, multiple records, raw query, and NXDOMAIN" {
     try testing.expectEqual(dns.Rcode.name_error, nx.value.header.options.rcode);
 }
 
+test "TCP connect reports refusal from a bound port without a listener" {
+    const posix = std.posix;
+    const sock = try posix.socket(posix.AF.INET, posix.SOCK.STREAM, posix.IPPROTO.TCP);
+    defer dns.net.closeSocket(sock);
+    var addr = try std.net.Address.parseIp("127.0.0.1", 0);
+    try posix.bind(sock, &addr.any, addr.getOsSockLen());
+    addr.setPort(try dns.net.localPort(sock));
+
+    // Keep the port reserved throughout both attempts.
+    try testing.expectError(error.Timeout, dns.Client.connect(testing.allocator, .{
+        .server = addr,
+        .transport = .tcp,
+        .default_timeout_ms = 0,
+    }));
+    try testing.expectError(error.NetworkError, dns.Client.connect(testing.allocator, .{
+        .server = addr,
+        .transport = .tcp,
+        .default_timeout_ms = 5000,
+    }));
+}
+
 test "TCP AAAA lookup" {
     const allocator = testing.allocator;
     var mock = MockServer{};

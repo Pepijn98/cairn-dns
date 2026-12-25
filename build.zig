@@ -32,6 +32,15 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run all unit and loopback integration tests");
 
+    if (target.result.os.tag == .windows) {
+        const windows_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("src/windows_connect.zig"),
+            .target = target,
+            .optimize = optimize,
+        }) });
+        test_step.dependOn(&b.addRunArtifact(windows_tests).step);
+    }
+
     const test_files = [_][]const u8{
         "tests/protocol_tests.zig",
         "tests/srv_tests.zig",

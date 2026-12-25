@@ -4,6 +4,7 @@ const protocol = @import("protocol.zig");
 const srv = @import("srv.zig");
 const net = @import("net.zig");
 const metrics = @import("stats.zig");
+const connectTcpUntil = if (net.is_windows) @import("windows_connect.zig").connectUntil else net.connectUntil;
 
 pub const Allocator = std.mem.Allocator;
 
@@ -141,7 +142,7 @@ pub const Client = struct {
                 const sock = posix.socket(config.server.any.family, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, posix.IPPROTO.TCP) catch return error.SocketError;
                 errdefer net.closeSocket(sock);
                 net.setKeepAlive(sock);
-                net.connectUntil(sock, config.server, deadline) catch |err| return ioError(err);
+                connectTcpUntil(sock, config.server, deadline) catch |err| return ioError(err);
                 break :blk initWithSocket(allocator, sock, config.server, .tcp, config.default_timeout_ms, false, fallback_parent);
             },
         };

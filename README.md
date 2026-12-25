@@ -5,19 +5,20 @@ Idiomatic Zig 0.15+ DNS client, server, and wire protocol library originally por
 ## DNS lookup stats
 
 Run `zig build stats -Doptimize=ReleaseSafe -- --summary` to compare lookup
-paths against the [loopback resolver](examples/stats.zig). This sample used
-Zig 0.15.2 on Windows x86-64, one lookup at a time with no pauses.
+paths against the [loopback resolver](examples/stats.zig). Each run issues
+200 sequential queries per row with no pauses. The table shows the median
+of each metric across five runs on Windows x86-64 with Zig 0.15.2.
 
 ```text
 Lookup              Queries       QPS   p50 ms   p95 ms   p99 ms   RX B/q   Fallbacks
-A (UDP)                 200    3879.7    0.249    0.338    0.456       43           0
-AAAA (UDP)              200    4053.8    0.237    0.317    0.356       55           0
-NXDOMAIN (UDP)          200    4085.9    0.241    0.299    0.330       30           0
-40 A (TCP reused)       200   15606.0    0.061    0.085    0.109      668           0
-40 A (UDP -> TCP)       200     572.2    0.833    1.801   22.199      696         200
+A (UDP)                 200    4137.6    0.234    0.316    0.392       43           0
+AAAA (UDP)              200    4273.9    0.220    0.298    0.332       55           0
+NXDOMAIN (UDP)          200    4217.9    0.233    0.289    0.335       30           0
+40 A (TCP reused)       200   18117.1    0.050    0.084    0.116      668           0
+40 A (UDP -> TCP)       200    1204.6    0.819    0.972    1.129      696         200
 ```
 
-All 1,000 lookups returned the expected result, including 200 NXDOMAIN
+All 5,000 lookups returned the expected result, including 1,000 NXDOMAIN
 responses for a missing name. No lookup timed out or returned SERVFAIL.
 
 The last two rows fetch the same 40 IPv4 addresses. The 668-byte answer
@@ -25,6 +26,11 @@ exceeds the resolver's 512-byte UDP limit. In the final row, the client
 receives a 28-byte truncated reply before retrying on a new TCP connection.
 `RX B/q` counts DNS payload bytes received per lookup across both transports.
 Latency percentiles include the time spent retrying.
+
+On Windows, the client uses Winsock `select` to check whether a TCP connection
+succeeded. It reads `SO_ERROR` only on failure. In five paired loopback runs
+against commit `7af7387`, median fallback p95 fell from 13.233 to 0.972 ms
+and p99 from 23.630 to 1.129 ms.
 
 ## Modules & Layout
 
