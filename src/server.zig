@@ -56,6 +56,9 @@ pub const Config = struct {
     udp: bool = true,
     tcp: bool = true,
     max_udp_size: usize = 512,
+    max_tcp_connections: usize = 128,
+    tcp_idle_timeout_ms: u64 = 10_000,
+    tcp_write_timeout_ms: u64 = 5_000,
 };
 
 const poll_interval_ms: i32 = 25;
@@ -75,8 +78,20 @@ pub const Server = struct {
     udp_thread: ?std.Thread = null,
     tcp_thread: ?std.Thread = null,
 
-    conn_mutex: std.Thread.Mutex = .{},
-    conn_threads: std.ArrayList(std.Thread) = .empty,
+    workers: ?*Worker = null,
+    worker_count: std.atomic.Value(usize) = .init(0),
+
+    // Only the accept loop owns the list. Worker nodes stay at stable
+    // addresses until their threads have been joined.
+    const Worker = struct {
+        thread: std.Thread = undefined,
+        done: std.atomic.Value(bool) = .init(false),
+        next: ?*Worker = null,
+    };
+    /// Number of occupied slots, including workers awaiting cleanup.
+    pub fn tcpWorkerCount(self: *const Server) usize {
+        return self.worker_count.load(.acquire);
+    }
 
     pub fn init(allocator: Allocator, config: Config, handler: Handler) Server {
         return .{
@@ -97,34 +112,49 @@ pub const Server = struct {
 
         self.udp_port = null;
         self.tcp_port = null;
-        var bind_addr = try std.net.Address.parseIp(self.config.host, self.config.port);
-
-        if (self.config.udp) {
-            const sock = try posix.socket(bind_addr.any.family, posix.SOCK.DGRAM, posix.IPPROTO.UDP);
-            errdefer net.closeSocket(sock);
-
-            net.disableUdpConnReset(sock);
-            try net.setReuseAddr(sock);
-            try posix.bind(sock, &bind_addr.any, bind_addr.getOsSockLen());
-
-            self.udp_port = try net.localPort(sock);
-            self.udp_thread = try std.Thread.spawn(.{}, udpLoop, .{ self, sock });
-            self.udp_socket = sock; // No more fallible work in this scope.
+        const addr = try std.net.Address.parseIp(self.config.host, self.config.port);
+        // Ephemeral port availability is independent across transports.
+        const attempts: usize = if (self.config.port == 0 and self.config.udp and self.config.tcp) 32 else 1;
+        for (0..attempts) |i| {
+            self.bindSockets(addr) catch |err| switch (err) {
+                error.AddressInUse, error.AccessDenied => {
+                    if (i + 1 == attempts) return err;
+                    continue;
+                },
+                else => return err,
+            };
+            break;
         }
+        if (self.udp_socket) |sock| self.udp_thread = try std.Thread.spawn(.{}, udpLoop, .{ self, sock });
+        if (self.tcp_socket) |sock| self.tcp_thread = try std.Thread.spawn(.{}, tcpAcceptLoop, .{ self, sock });
+    }
 
+    fn bindSockets(self: *Server, addr: std.net.Address) !void {
+        var bind_addr = addr;
+        var udp: ?posix.socket_t = null;
+        var tcp: ?posix.socket_t = null;
+        errdefer if (udp) |sock| net.closeSocket(sock);
+        errdefer if (tcp) |sock| net.closeSocket(sock);
         if (self.config.tcp) {
-            if (self.udp_port) |port| bind_addr.setPort(port);
-            const sock = try posix.socket(bind_addr.any.family, posix.SOCK.STREAM, posix.IPPROTO.TCP);
-            errdefer net.closeSocket(sock);
-
-            try net.setReuseAddr(sock);
+            const sock = try posix.socket(addr.any.family, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, posix.IPPROTO.TCP);
+            tcp = sock;
+            if (!net.is_windows) try net.setReuseAddr(sock);
             try posix.bind(sock, &bind_addr.any, bind_addr.getOsSockLen());
             try posix.listen(sock, 256);
-
-            self.tcp_port = try net.localPort(sock);
-            self.tcp_thread = try std.Thread.spawn(.{}, tcpAcceptLoop, .{ self, sock });
-            self.tcp_socket = sock; // No more fallible work in this scope.
+            bind_addr.setPort(try net.localPort(sock));
         }
+        if (self.config.udp) {
+            const sock = try posix.socket(addr.any.family, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, posix.IPPROTO.UDP);
+            udp = sock;
+            net.disableUdpConnReset(sock);
+            try posix.bind(sock, &bind_addr.any, bind_addr.getOsSockLen());
+            bind_addr.setPort(try net.localPort(sock));
+        }
+        // Transfer both sockets together. From here on only stop() closes them.
+        self.udp_socket = udp;
+        self.tcp_socket = tcp;
+        if (udp != null) self.udp_port = bind_addr.getPort();
+        if (tcp != null) self.tcp_port = bind_addr.getPort();
     }
 
     pub fn stop(self: *Server) void {
@@ -147,19 +177,24 @@ pub const Server = struct {
             net.closeSocket(sock);
             self.tcp_socket = null;
         }
-
-        while (true) {
-            self.conn_mutex.lock();
-            const maybe_t = self.conn_threads.pop();
-            self.conn_mutex.unlock();
-            const t = maybe_t orelse break;
-            t.join();
-        }
     }
 
     pub fn deinit(self: *Server) void {
         self.stop();
-        self.conn_threads.deinit(self.allocator);
+    }
+
+    fn reapWorkers(self: *Server, all: bool) void {
+        var link = &self.workers;
+        while (link.*) |worker| {
+            if (!all and !worker.done.load(.acquire)) {
+                link = &worker.next;
+                continue;
+            }
+            worker.thread.join();
+            link.* = worker.next;
+            self.allocator.destroy(worker);
+            _ = self.worker_count.fetchSub(1, .release);
+        }
     }
 
     fn udpLoop(self: *Server, sock: posix.socket_t) void {
@@ -221,7 +256,9 @@ pub const Server = struct {
     }
 
     fn tcpAcceptLoop(self: *Server, listen_sock: posix.socket_t) void {
+        defer self.reapWorkers(true);
         while (self.running.load(.acquire)) {
+            self.reapWorkers(false);
             const readable = net.waitReadable(listen_sock, poll_interval_ms) catch {
                 if (!self.running.load(.acquire)) break;
                 continue;
@@ -230,33 +267,39 @@ pub const Server = struct {
 
             var peer: std.net.Address = undefined;
             var peer_len: posix.socklen_t = @sizeOf(std.net.Address);
-            const conn_sock = posix.accept(listen_sock, &peer.any, &peer_len, 0) catch continue;
-            net.setKeepAlive(conn_sock);
-
-            const thread = std.Thread.spawn(.{}, handleTcpConn, .{ self, conn_sock, peer }) catch {
+            const conn_sock = posix.accept(listen_sock, &peer.any, &peer_len, posix.SOCK.NONBLOCK) catch continue;
+            self.reapWorkers(false);
+            if (self.tcpWorkerCount() >= self.config.max_tcp_connections) {
+                net.closeSocket(conn_sock);
+                continue;
+            }
+            const worker = self.allocator.create(Worker) catch {
                 net.closeSocket(conn_sock);
                 continue;
             };
-
-            self.conn_mutex.lock();
-            self.conn_threads.append(self.allocator, thread) catch {
-                self.conn_mutex.unlock();
-                thread.join();
+            worker.* = .{ .next = self.workers };
+            net.setKeepAlive(conn_sock);
+            worker.thread = std.Thread.spawn(.{}, handleTcpConn, .{ self, worker, conn_sock, peer }) catch {
+                self.allocator.destroy(worker);
+                net.closeSocket(conn_sock);
                 continue;
             };
-            self.conn_mutex.unlock();
+            self.workers = worker;
+            _ = self.worker_count.fetchAdd(1, .release);
         }
     }
 
-    fn handleTcpConn(self: *Server, conn_sock: posix.socket_t, remote: std.net.Address) void {
+    fn handleTcpConn(self: *Server, worker: *Worker, conn_sock: posix.socket_t, remote: std.net.Address) void {
+        defer worker.done.store(true, .release);
         defer net.closeSocket(conn_sock);
 
         var decoder = protocol.FrameDecoder.init(self.allocator);
         defer decoder.deinit();
 
+        var idle = net.Deadline.init(self.config.tcp_idle_timeout_ms);
         var buf: [8192]u8 = undefined;
         while (self.running.load(.acquire)) {
-            const readable = net.waitReadable(conn_sock, poll_interval_ms) catch break;
+            const readable = net.waitReadable(conn_sock, idle.pollMs() catch break) catch break;
             if (!readable or !self.running.load(.acquire)) continue;
 
             const n = net.recv(conn_sock, &buf, 0) catch |err| switch (err) {
@@ -277,16 +320,12 @@ pub const Server = struct {
                 if (!query.header.options.isQuestion()) continue;
 
                 const ctx = RequestContext{ .remote_address = remote, .transport = .tcp };
-                const response = self.handler.handle(aa, query, ctx) catch {
-                    const err_bytes = errorResponse(query, .server_failure).encodeAlloc(aa) catch return;
-                    const framed_err = protocol.encodeFrame(aa, err_bytes) catch return;
-                    net.sendAll(conn_sock, framed_err) catch return;
-                    continue;
-                };
-
+                const response = self.handler.handle(aa, query, ctx) catch errorResponse(query, .server_failure);
                 const resp_bytes = response.encodeAlloc(aa) catch return;
                 const framed = protocol.encodeFrame(aa, resp_bytes) catch return;
-                net.sendAll(conn_sock, framed) catch return;
+                net.writeUntil(conn_sock, framed, null, net.Deadline.init(self.config.tcp_write_timeout_ms), &self.running, true) catch return;
+                // Incomplete frames never extend the idle period.
+                idle = net.Deadline.init(self.config.tcp_idle_timeout_ms);
             }
         }
     }

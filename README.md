@@ -120,3 +120,15 @@ writer, socket writes and response collection. A TCP fallback shares the
 remaining lookup time. After TCP disconnect, create a new client. Call
 `close()` to cancel outstanding operations, join the callers, then `deinit()`.
 Multicast collection returns `error.Cancelled` when cancelled.
+
+### TCP server limits
+
+| Config field | Default | Behavior |
+| --- | ---: | --- |
+| `max_tcp_connections` | 128 | Close excess connections before spawning a worker. |
+| `tcp_idle_timeout_ms` | 10000 | Allow this long for a complete query between replies. |
+| `tcp_write_timeout_ms` | 5000 | Close the connection if a response cannot be written in time. |
+
+Zero means no available slots or an immediately expired deadline. Completed
+workers are joined by the accept loop. Shutdown interrupts socket waits, but
+application handlers must still return before shutdown can complete.
