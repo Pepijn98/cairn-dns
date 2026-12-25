@@ -44,7 +44,10 @@ pub fn build(b: *std.Build) void {
     const test_files = [_][]const u8{
         "tests/protocol_tests.zig",
         "tests/srv_tests.zig",
-        "tests/server_client_tests.zig",
+        "tests/client_tests.zig",
+        "tests/server_tests.zig",
+        "tests/fallback_tests.zig",
+        "tests/stats_tests.zig",
         "tests/pool_tests.zig",
         "tests/multicast_tests.zig",
     };
