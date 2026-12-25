@@ -10,11 +10,11 @@ Zig 0.15.2 on Windows x86-64, one lookup at a time with no pauses.
 
 ```text
 Lookup              Queries       QPS   p50 ms   p95 ms   p99 ms   RX B/q   Fallbacks
-A (UDP)                 200    3914.2    0.243    0.330    0.411       43           0
-AAAA (UDP)              200    4128.6    0.235    0.306    0.332       55           0
-NXDOMAIN (UDP)          200    4042.2    0.237    0.299    0.497       30           0
-40 A (TCP reused)       200   14194.7    0.068    0.100    0.196      668           0
-40 A (UDP -> TCP)       200      30.8   30.749   46.055   46.761      696         200
+A (UDP)                 200    3879.7    0.249    0.338    0.456       43           0
+AAAA (UDP)              200    4053.8    0.237    0.317    0.356       55           0
+NXDOMAIN (UDP)          200    4085.9    0.241    0.299    0.330       30           0
+40 A (TCP reused)       200   15606.0    0.061    0.085    0.109      668           0
+40 A (UDP -> TCP)       200     572.2    0.833    1.801   22.199      696         200
 ```
 
 All 1,000 lookups returned the expected result, including 200 NXDOMAIN

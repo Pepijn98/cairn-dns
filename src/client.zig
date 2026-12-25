@@ -134,7 +134,7 @@ pub const Client = struct {
         return connectWithDeadline(allocator, config, net.Deadline.init(config.default_timeout_ms), null);
     }
 
-    fn connectWithDeadline(allocator: Allocator, config: Config, deadline: net.Deadline, parent_store: ?*metrics.Store) Error!*Client {
+    fn connectWithDeadline(allocator: Allocator, config: Config, deadline: net.Deadline, fallback_parent: ?*Client) Error!*Client {
         const client = try switch (config.transport) {
             .udp => createUdp(allocator, config.server, config.default_timeout_ms, false),
             .tcp => blk: {
@@ -142,7 +142,7 @@ pub const Client = struct {
                 errdefer net.closeSocket(sock);
                 net.setKeepAlive(sock);
                 net.connectUntil(sock, config.server, deadline) catch |err| return ioError(err);
-                break :blk initWithSocket(allocator, sock, config.server, .tcp, config.default_timeout_ms, false, parent_store);
+                break :blk initWithSocket(allocator, sock, config.server, .tcp, config.default_timeout_ms, false, fallback_parent);
             },
         };
         client.srv_policy = config.srv_policy;
@@ -218,7 +218,7 @@ pub const Client = struct {
         transport: Transport,
         default_timeout_ms: u64,
         is_multicast: bool,
-        parent_store: ?*metrics.Store,
+        fallback_parent: ?*Client,
     ) Error!*Client {
         const self = try allocator.create(Client);
         errdefer allocator.destroy(self);
@@ -231,10 +231,15 @@ pub const Client = struct {
             .default_timeout_ms = default_timeout_ms,
             .is_multicast = is_multicast,
             .stats_store = metrics.Store.init(),
-            .parent_store = parent_store,
+            .parent_store = if (fallback_parent) |parent| parent.meter() else null,
         };
 
-        if (sock != null) self.reader_thread = std.Thread.spawn(.{}, readerLoop, .{self}) catch return error.NetworkError;
+        if (sock != null) {
+            self.reader_thread = switch (transport) {
+                .udp => std.Thread.spawn(.{}, udpReaderLoop, .{self}),
+                .tcp => std.Thread.spawn(.{}, tcpReaderLoop, .{ self, fallback_parent != null }),
+            } catch return error.NetworkError;
+        }
         return self;
     }
 
@@ -605,7 +610,7 @@ pub const Client = struct {
             resp.deinit();
             try op.check();
             self.meter().fallback();
-            const tcp = try connectWithDeadline(self.allocator, .{ .server = self.server, .transport = .tcp, .default_timeout_ms = deadline.milliseconds() }, deadline, self.meter());
+            const tcp = try connectWithDeadline(self.allocator, .{ .server = self.server, .transport = .tcp, .default_timeout_ms = deadline.milliseconds() }, deadline, self);
             defer tcp.deinit();
             resp = try tcp.queryMessage(host, kind, .{ .operation = op });
         }
@@ -909,13 +914,6 @@ pub const Client = struct {
         return .{ .arena = resp.arena, .value = try out.toOwnedSlice(aa) };
     }
 
-    fn readerLoop(self: *Client) void {
-        switch (self.transport) {
-            .udp => self.udpReaderLoop(),
-            .tcp => self.tcpReaderLoop(),
-        }
-    }
-
     fn udpReaderLoop(self: *Client) void {
         var buf: [65536]u8 = undefined;
         while (!self.closed.load(.acquire)) {
@@ -932,7 +930,7 @@ pub const Client = struct {
                     continue;
                 },
             };
-            self.dispatchResponse(buf[0..n]);
+            _ = self.dispatchResponse(buf[0..n]);
         }
     }
 
@@ -941,7 +939,7 @@ pub const Client = struct {
         self.failAllPending(err);
     }
 
-    fn tcpReaderLoop(self: *Client) void {
+    fn tcpReaderLoop(self: *Client, single_response: bool) void {
         var decoder = protocol.FrameDecoder.init(self.allocator);
         defer decoder.deinit();
 
@@ -976,16 +974,20 @@ pub const Client = struct {
                     return;
                 }) orelse break;
                 defer self.allocator.free(frame);
-                self.dispatchResponse(frame);
+                // A fallback has no further queries. Avoid another socket poll
+                // while the caller joins this reader after the matching reply.
+                const matched = self.dispatchResponse(frame);
+                if (single_response and matched) return;
             }
         }
     }
 
-    fn dispatchResponse(self: *Client, packet: []const u8) void {
+    /// True when this packet was delivered to a pending query.
+    fn dispatchResponse(self: *Client, packet: []const u8) bool {
         const transport: metrics.Transport = if (self.is_multicast) .mdns else .tcp;
         if (packet.len < protocol.header_len or packet[2] & 0x80 == 0) {
             self.meter().received(transport, packet, false);
-            return;
+            return false;
         }
         const id = std.mem.readInt(u16, packet[0..2], .big);
 
@@ -1009,7 +1011,7 @@ pub const Client = struct {
                         mq.mutex.unlock();
                     }
                 }
-                return;
+                return false;
             };
             defer response.deinit();
             var it = self.pending_multicast.keyIterator();
@@ -1029,7 +1031,7 @@ pub const Client = struct {
             }
         }
         if (self.pending_unicast.get(id)) |q| {
-            if (!self.is_multicast and !matches(q.request, packet)) return;
+            if (!self.is_multicast and !matches(q.request, packet)) return false;
             const copy = self.allocator.dupe(u8, packet) catch null;
             q.mutex.lock();
             if (!q.done) {
@@ -1042,6 +1044,7 @@ pub const Client = struct {
             }
             q.mutex.unlock();
         }
+        return matched;
     }
 
     fn failAllPending(self: *Client, err: Error) void {
