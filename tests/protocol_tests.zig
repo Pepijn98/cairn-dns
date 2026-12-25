@@ -246,3 +246,47 @@ test "name allocation respects remaining decode budget" {
     r.allocation_budget = 2;
     try testing.expectError(error.MessageTooLarge, r.readName(testing.failing_allocator));
 }
+
+test "strict parser requires complete messages and exact structured RDATA" {
+    const records = [_]dns.Record.Data{
+        .{ .ns = "ns.example" },                                     .{ .cname = "host.example" },                                                      .{ .ptr = "service.example" },
+        .{ .mx = .{ .preference = 1, .exchange = "mail.example" } }, .{ .srv = .{ .priority = 1, .weight = 1, .port = 80, .target = "host.example" } }, .{ .soa = .{ .mname = "ns.example", .rname = "admin.example", .serial = 1, .refresh = 2, .retry = 3, .expire = 4, .minimum = 5 } },
+    };
+    for (records) |record| {
+        const message = dns.Message{ .answers = &.{.{ .name = ".", .data = record }} };
+        var buf: [512]u8 = undefined;
+        const wire = try message.encodeInto(&buf);
+        var exact = try dns.Message.parse(testing.allocator, wire);
+        defer exact.deinit();
+        try testing.expectEqualDeep(record, exact.value.answers[0].data);
+        buf[wire.len] = 0;
+        const padded = buf[0 .. wire.len + 1];
+        try testing.expectError(error.InvalidMessage, dns.Message.parse(testing.allocator, padded));
+        var legacy = try dns.Message.parseWithMode(testing.allocator, padded, .compatible);
+        defer legacy.deinit();
+        // Header, root owner, type, class and TTL precede RDLENGTH.
+        const len_field = buf[21..23];
+        std.mem.writeInt(u16, len_field, std.mem.readInt(u16, len_field, .big) + 1, .big);
+        try testing.expectError(error.InvalidMessage, dns.Message.parse(testing.allocator, padded));
+        var compatible = try dns.Message.parseWithMode(testing.allocator, padded, .compatible);
+        defer compatible.deinit();
+        try testing.expectEqualDeep(record, compatible.value.answers[0].data);
+    }
+}
+
+test "strict compression follows earlier verified boundaries only" {
+    const header = "\x00\x00\x01\x00\x00\x02\x00\x00\x00\x00\x00\x00";
+    const question = "\x03www\x07example\x00\x00\x01\x00\x01";
+    const suffix = header ++ question ++ "\xc0\x10\x00\x01\x00\x01";
+    var valid = try dns.Message.parse(testing.allocator, suffix);
+    defer valid.deinit();
+    try testing.expectEqualStrings("example", valid.value.questions[1].name);
+    const non_label = header ++ question ++ "\xc0\x00\x00\x01\x00\x01";
+    const forward = header ++ "\xc0\x12\x00\x01\x00\x01" ++ question;
+    for ([_][]const u8{ non_label, forward }) |packet| {
+        try testing.expectError(error.InvalidCompressionPointer, dns.Message.parse(testing.allocator, packet));
+        var compat = try dns.Message.parseWithMode(testing.allocator, packet, .compatible);
+        defer compat.deinit();
+        try testing.expectEqual(@as(usize, 2), compat.value.questions.len);
+    }
+}

@@ -189,3 +189,12 @@ Connectors can accept a third `dns.client.Operation` argument. Check
 remaining I/O budget. Two-argument callbacks still work. The library cannot
 interrupt arbitrary callback code or reclaim resources returned by a connector.
 Authenticate discovered services separately.
+
+### Wire decoding policy
+
+`Message.parse` and `Message.parseArena` now default to strict decoding. They
+require exact message and structured record lengths. Compression pointers must
+refer to an earlier label boundary known to the reader. Unknown RDATA stays
+opaque. For legacy inputs, explicitly use `Message.parseWithMode(allocator, bytes, .compatible)`
+or `parseArenaWithMode`. Compatibility mode permits trailing bytes and unverified
+in-packet pointer targets while retaining bounds, jump and allocation checks.

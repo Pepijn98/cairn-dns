@@ -8,6 +8,8 @@ pub const max_compression_jumps: usize = 128;
 pub const max_compression_offset: usize = 0x3FFF;
 pub const header_len: usize = 12;
 
+pub const DecodeMode = enum { strict, compatible };
+
 pub const ProtocolError = error{
     InvalidMessage,
     InvalidLabel,
@@ -389,16 +391,25 @@ pub const Message = struct {
 
     /// Decodes a wire-format DNS message into a `Parsed(Message)` owning a single arena.
     pub fn parse(allocator: Allocator, bytes: []const u8) ProtocolError!Parsed(Message) {
+        return parseWithMode(allocator, bytes, .strict);
+    }
+
+    pub fn parseWithMode(allocator: Allocator, bytes: []const u8, mode: DecodeMode) ProtocolError!Parsed(Message) {
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
-        const value = try parseArena(arena.allocator(), bytes);
+        const value = try parseArenaWithMode(arena.allocator(), bytes, mode);
         return .{ .arena = arena, .value = value };
     }
 
     /// Decodes a wire-format DNS message using a caller-owned arena or allocator.
     pub fn parseArena(arena: Allocator, bytes: []const u8) ProtocolError!Message {
+        return parseArenaWithMode(arena, bytes, .strict);
+    }
+
+    pub fn parseArenaWithMode(arena: Allocator, bytes: []const u8, mode: DecodeMode) ProtocolError!Message {
         if (bytes.len > std.math.maxInt(u16)) return error.MessageTooLarge;
         var reader = Reader.init(bytes);
+        reader.mode = mode;
         const header = try reader.readHeader();
 
         // Even a root question needs five bytes and a root RR needs eleven.
@@ -413,6 +424,7 @@ pub const Message = struct {
         const answers = try reader.readRecords(arena, header.answer_count);
         const authorities = try reader.readRecords(arena, header.authority_count);
         const additionals = try reader.readRecords(arena, header.additional_count);
+        if (mode == .strict and reader.remaining() != 0) return error.InvalidMessage;
 
         return .{
             .header = header,
@@ -453,6 +465,10 @@ pub const Message = struct {
 pub const Reader = struct {
     data: []const u8,
     pos: usize = 0,
+    mode: DecodeMode = .strict,
+    // Compression offsets have 14 bits. Track only confirmed starts of
+    // labels, root terminators and pointers in previously decoded names.
+    boundaries: std.StaticBitSet(max_compression_offset + 1) = .initEmpty(),
 
     /// Logical allocation budget per decoded message, excluding allocator overhead.
     allocation_budget: usize = 4 * 1024 * 1024,
@@ -466,7 +482,7 @@ pub const Reader = struct {
         return .{ .data = data };
     }
 
-    pub fn remaining(self: Reader) usize {
+    pub fn remaining(self: *const Reader) usize {
         return self.data.len - self.pos;
     }
 
@@ -479,7 +495,7 @@ pub const Reader = struct {
     }
 
     pub fn readBytes(self: *Reader, len: usize) ProtocolError![]const u8 {
-        if (self.pos + len > self.data.len) return error.TruncatedData;
+        if (len > self.remaining()) return error.TruncatedData;
         const slice = self.data[self.pos .. self.pos + len];
         self.pos += len;
         return slice;
@@ -531,6 +547,7 @@ pub const Reader = struct {
 
                 const offset: usize = (@as(usize, len_byte & 0x3F) << 8) | low;
                 if (offset >= self.data.len) return error.InvalidCompressionPointer;
+                if (self.mode == .strict and (offset >= cur - 2 or !self.boundaries.isSet(offset))) return error.InvalidCompressionPointer;
                 cur = offset;
             } else {
                 const len: usize = len_byte;
@@ -554,6 +571,16 @@ pub const Reader = struct {
             }
         }
 
+        if (self.mode == .strict) {
+            // Publish only after the entire name has been checked.
+            var start = self.pos;
+            while (start <= max_compression_offset) {
+                self.boundaries.set(start);
+                const len = self.data[start];
+                if (len == 0 or len >= 64) break;
+                start += 1 + @as(usize, len);
+            }
+        }
         self.pos = if (jumped) saved_pos else cur;
         if (out_len == 0) return ".";
         try self.charge(out_len);
@@ -646,6 +673,11 @@ pub const Reader = struct {
             } },
         };
 
+        if (self.mode == .strict) switch (data) {
+            // These variants consume the entire RDATA slice directly.
+            .a, .aaaa, .txt, .other => {},
+            else => if (self.pos != rdata_end) return error.InvalidMessage,
+        };
         return .{
             .name = name,
             .class = class,
