@@ -7,7 +7,8 @@ const protocol = @import("../protocol.zig");
 const srv = @import("../srv.zig");
 const net = @import("../net.zig");
 const metrics = @import("../stats.zig");
-const pool_mod = @import("../tcp_pool.zig");
+const multicast = @import("multicast.zig");
+const pool_mod = @import("tcp_pool.zig");
 pub const TcpPoolConfig = pool_mod.Config;
 const connectTcpUntil = if (net.is_windows) @import("../windows_connect.zig").connectUntil else net.connectUntil;
 
@@ -92,17 +93,6 @@ pub const MulticastLimits = struct {
     max_total_bytes: usize = 8 * 1024 * 1024,
 };
 
-const PendingMulticast = struct {
-    failure: ?Error = null,
-    charged: usize = 0,
-    request: protocol.Message,
-    stop_write: std.atomic.Value(bool) = .init(false),
-    mutex: std.Thread.Mutex = .{},
-    cond: std.Thread.Condition = .{},
-    cancelled: bool = false,
-    responses: std.ArrayList([]u8) = .empty,
-};
-
 /// Per-query UDP sockets and a shared reader for TCP or multicast.
 /// Call `deinit()` when finished.
 pub const Client = struct {
@@ -125,7 +115,7 @@ pub const Client = struct {
     pending_unicast: std.AutoHashMapUnmanaged(u16, *PendingQuery) = .empty,
     multicast_limits: MulticastLimits = .{},
     multicast_bytes: usize = 0,
-    pending_multicast: std.AutoHashMapUnmanaged(*PendingMulticast, void) = .empty,
+    pending_multicast: std.AutoHashMapUnmanaged(*multicast.PendingMulticast, void) = .empty,
 
     reader_thread: ?std.Thread = null,
 
@@ -470,128 +460,7 @@ pub const Client = struct {
         }
     }
 
-    fn matches(request: protocol.Message, packet: []const u8) bool {
-        var reader = protocol.Reader.init(packet);
-        const h = reader.readHeader() catch return false;
-        if (!h.options.qr or h.id != request.header.id or h.options.opcode != request.header.options.opcode or h.question_count != request.questions.len) return false;
-        var storage: [512]u8 = undefined;
-        for (request.questions) |q| {
-            var fba = std.heap.FixedBufferAllocator.init(&storage);
-            const echoed = reader.readQuestion(fba.allocator()) catch return false;
-            if (echoed.type != q.type or echoed.class != q.class or !protocol.namesEqual(echoed.name, q.name)) return false;
-        }
-        return true;
-    }
-
-    /// Sends a multicast DNS message and collects all responses received within `timeout_ms`.
-    pub fn sendMulticast(
-        self: *Client,
-        msg: protocol.Message,
-        timeout_ms: u64,
-    ) Error!protocol.Parsed([]protocol.Message) {
-        const request = meter(self).beginMessage(msg);
-        errdefer |err| request.fail(err);
-        const result = try self.collectMessages(msg, timeout_ms);
-        request.finish(if (result.value.len == 0) .empty_collection else .ok);
-        return result;
-    }
-
-    fn collectMessages(self: *Client, msg: protocol.Message, timeout_ms: u64) Error!protocol.Parsed([]protocol.Message) {
-        const deadline = net.Deadline.init(timeout_ms);
-        var stack_buf: [512]u8 = undefined;
-        var heap_buf: ?[]u8 = null;
-        defer if (heap_buf) |b| self.allocator.free(b);
-
-        const encoded = msg.encodeInto(&stack_buf) catch |err| switch (err) {
-            error.MessageTooLarge => blk: {
-                const allocated = try msg.encodeAlloc(self.allocator);
-                heap_buf = allocated;
-                break :blk allocated;
-            },
-            else => return err,
-        };
-
-        if (!self.is_multicast) return error.InvalidMessage;
-        var pending: PendingMulticast = .{ .request = msg };
-        defer {
-            for (pending.responses.items) |buf| self.allocator.free(buf);
-            pending.responses.deinit(self.allocator);
-            self.cache_mutex.lock();
-            self.multicast_bytes -= pending.charged;
-            self.cache_mutex.unlock();
-        }
-
-        {
-            self.cache_mutex.lock();
-            defer self.cache_mutex.unlock();
-            if (self.closed.load(.acquire)) return error.Cancelled;
-            if (self.pending_multicast.count() >= self.multicast_limits.max_pending) return error.CollectionLimit;
-            try self.pending_multicast.put(self.allocator, &pending, {});
-        }
-
-        self.writeEncoded(encoded, deadline, &pending.stop_write) catch |err| {
-            self.cache_mutex.lock();
-            _ = self.pending_multicast.remove(&pending);
-            self.cache_mutex.unlock();
-            return err;
-        };
-
-        pending.mutex.lock();
-        while (!pending.cancelled and pending.failure == null) {
-            const left = deadline.remaining();
-            if (left == 0) break;
-            pending.cond.timedWait(&pending.mutex, left) catch |err| switch (err) {
-                error.Timeout => break,
-            };
-        }
-        pending.mutex.unlock();
-
-        self.cache_mutex.lock();
-        _ = self.pending_multicast.remove(&pending);
-        pending.mutex.lock();
-        const raw_count = pending.responses.items.len;
-        const cancelled = pending.cancelled;
-        pending.mutex.unlock();
-        self.cache_mutex.unlock();
-
-        if (cancelled) return error.Cancelled;
-        if (pending.failure) |failure| return failure;
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        errdefer arena.deinit();
-        const aa = arena.allocator();
-
-        const results = try aa.alloc(protocol.Message, raw_count);
-        for (pending.responses.items, results) |raw, *result| result.* = try protocol.Message.parseArena(aa, raw);
-        return .{ .arena = arena, .value = results };
-    }
-
-    // Caller holds cache_mutex and the collection mutex. Account for both
-    // retained wire bytes and the decoded representation before accepting.
-    fn collect(self: *Client, mq: *PendingMulticast, packet: []const u8, decoded: usize) Error!void {
-        for (mq.responses.items) |prior| {
-            if (std.mem.eql(u8, prior, packet)) {
-                meter(self).duplicate();
-                return;
-            }
-        }
-        const charge = packet.len + decoded + @sizeOf(protocol.Message) + @sizeOf([]u8);
-        const limits = self.multicast_limits;
-        if (mq.responses.items.len >= limits.max_responses or charge > limits.max_bytes -| mq.charged or charge > limits.max_total_bytes -| self.multicast_bytes) return error.CollectionLimit;
-        const copy = try self.allocator.dupe(u8, packet);
-        errdefer self.allocator.free(copy);
-        try mq.responses.append(self.allocator, copy);
-        mq.charged += charge;
-        self.multicast_bytes += charge;
-    }
-
-    fn ioError(err: anyerror) Error {
-        return switch (err) {
-            error.Cancelled => error.Cancelled,
-            error.Timeout, error.ConnectionTimedOut => error.Timeout,
-            error.ConnectionClosed, error.ConnectionResetByPeer, error.BrokenPipe => error.ConnectionClosed,
-            else => error.NetworkError,
-        };
-    }
+    pub const sendMulticast = multicast.sendMulticast;
 
     fn writeEncoded(self: *Client, encoded: []const u8, deadline: net.Deadline, stop: *const std.atomic.Value(bool)) Error!void {
         while (!self.write_mutex.tryLock()) {
@@ -619,76 +488,6 @@ pub const Client = struct {
             return ioError(err);
         };
         meter(self).sent(.tcp, encoded.len);
-    }
-
-    fn relevant(msg: protocol.Message, resp: protocol.Message) bool {
-        for (msg.questions) |q| {
-            for (resp.answers) |rec| {
-                if (protocol.namesEqual(q.name, rec.name) and (q.type == .any or rec.data.recordType() == q.type or rec.data == .cname)) return true;
-            }
-        }
-        return msg.questions.len == 0;
-    }
-
-    fn pooledFallback(self: *Client, pool: *pool_mod.Pool, host: protocol.Name, kind: protocol.RecordType, op: Operation) Error!protocol.Parsed(protocol.Message) {
-        var retries: u8 = 0;
-        while (true) {
-            const lease = try pool.acquire(op, retries != 0);
-            var healthy = false;
-            defer pool.release(lease, healthy);
-            const response = self.exchangePooled(lease.sock, host, kind, op) catch |err| {
-                try op.check();
-                if (lease.reused and retries < pool.config.stale_retries and
-                    (err == error.ConnectionClosed or err == error.NetworkError))
-                {
-                    retries += 1;
-                    continue;
-                }
-                return err;
-            };
-            healthy = true;
-            return response;
-        }
-    }
-
-    // One borrower owns this stream for a complete framed exchange. Read
-    // exactly one frame at a time, retaining no buffered data across leases.
-    fn exchangePooled(self: *Client, sock: posix.socket_t, host: protocol.Name, kind: protocol.RecordType, op: Operation) Error!protocol.Parsed(protocol.Message) {
-        try op.check();
-        const msg = protocol.Message{
-            .header = .{ .id = std.crypto.random.int(u16), .options = .{ .rd = true } },
-            .questions = &.{.{ .name = host, .type = kind }},
-        };
-        var buf: [65535]u8 = undefined;
-        const encoded = try msg.encodeInto(buf[2..]);
-        std.mem.writeInt(u16, buf[0..2], @intCast(encoded.len), .big);
-        net.writeUntil(sock, buf[0 .. encoded.len + 2], null, op.deadline, &self.closed, false) catch |err| return ioError(err);
-        meter(self).sent(.tcp, encoded.len);
-        while (true) {
-            try readExact(sock, buf[0..2], op);
-            const len = std.mem.readInt(u16, buf[0..2], .big);
-            const packet = buf[0..len];
-            try readExact(sock, packet, op);
-            const matched = matches(msg, packet);
-            meter(self).received(.tcp, packet, matched);
-            if (matched) return protocol.Message.parse(self.allocator, packet);
-        }
-    }
-
-    fn readExact(sock: posix.socket_t, dest: []u8, op: Operation) Error!void {
-        var offset: usize = 0;
-        while (offset < dest.len) {
-            try op.check();
-            const n = net.recv(sock, dest[offset..], 0) catch |err| switch (err) {
-                error.WouldBlock => {
-                    _ = net.waitReadable(sock, try op.deadline.pollMs()) catch return error.NetworkError;
-                    continue;
-                },
-                else => return ioError(err),
-            };
-            if (n == 0) return error.ConnectionClosed;
-            offset += n;
-        }
     }
 
     pub const lookupA = typed.lookupA;
@@ -787,38 +586,7 @@ pub const Client = struct {
         var matched = false;
         defer meter(self).received(transport, packet, matched);
 
-        // RFC 6762 §18.1: mDNS responses have ID=0, so deliver them to all pending multicast queries.
-        if (self.is_multicast) {
-            var response = protocol.Message.parse(self.allocator, packet) catch |err| {
-                if (err == error.OutOfMemory) {
-                    var waiting = self.pending_multicast.keyIterator();
-                    while (waiting.next()) |ptr| {
-                        const mq = ptr.*;
-                        mq.mutex.lock();
-                        mq.failure = error.OutOfMemory;
-                        mq.cond.signal();
-                        mq.mutex.unlock();
-                    }
-                }
-                return false;
-            };
-            defer response.deinit();
-            var it = self.pending_multicast.keyIterator();
-            while (it.next()) |ptr| {
-                const mq = ptr.*;
-                if (id != 0 and mq.request.header.id != id) continue;
-                if (!relevant(mq.request, response.value)) continue;
-                mq.mutex.lock();
-                if (!mq.cancelled and mq.failure == null) {
-                    matched = true;
-                    self.collect(mq, packet, response.arena.queryCapacity()) catch |err| {
-                        mq.failure = err;
-                        mq.cond.signal();
-                    };
-                }
-                mq.mutex.unlock();
-            }
-        }
+        if (self.is_multicast) matched = multicast.dispatch(self, id, packet) orelse return false;
         if (self.pending_unicast.get(id)) |q| {
             if (!self.is_multicast and !matches(q.request, packet)) return false;
             const copy = self.allocator.dupe(u8, packet) catch null;
@@ -884,4 +652,26 @@ pub fn operation(self: *Client) Operation {
 
 pub const queryMessage = Client.queryMessage;
 pub const connectWithDeadline = Client.connectWithDeadline;
-pub const pooledFallback = Client.pooledFallback;
+pub const writeEncoded = Client.writeEncoded;
+
+pub fn ioError(err: anyerror) Error {
+    return switch (err) {
+        error.Cancelled => error.Cancelled,
+        error.Timeout, error.ConnectionTimedOut => error.Timeout,
+        error.ConnectionClosed, error.ConnectionResetByPeer, error.BrokenPipe => error.ConnectionClosed,
+        else => error.NetworkError,
+    };
+}
+
+pub fn matches(request: protocol.Message, packet: []const u8) bool {
+    var reader = protocol.Reader.init(packet);
+    const h = reader.readHeader() catch return false;
+    if (!h.options.qr or h.id != request.header.id or h.options.opcode != request.header.options.opcode or h.question_count != request.questions.len) return false;
+    var storage: [512]u8 = undefined;
+    for (request.questions) |q| {
+        var fba = std.heap.FixedBufferAllocator.init(&storage);
+        const echoed = reader.readQuestion(fba.allocator()) catch return false;
+        if (echoed.type != q.type or echoed.class != q.class or !protocol.namesEqual(echoed.name, q.name)) return false;
+    }
+    return true;
+}

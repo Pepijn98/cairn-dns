@@ -2,9 +2,9 @@
 //! Only the borrower can read or write a leased socket. A failed exchange
 //! retires that stream, so a late reply can never reach a later borrower.
 const std = @import("std");
-const net = @import("net.zig");
-const metrics = @import("stats.zig");
-const client = @import("client.zig");
+const net = @import("../net.zig");
+const metrics = @import("../stats.zig");
+const client = @import("core.zig");
 const Socket = std.posix.socket_t;
 const Error = client.Error;
 const Open = *const fn (*client.Client, net.Deadline) Error!Socket;

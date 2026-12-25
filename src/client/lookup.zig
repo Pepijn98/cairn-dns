@@ -1,5 +1,6 @@
 //! Typed lookups, DNS status checks and CNAME filtering.
 const std = @import("std");
+const fallback = @import("fallback.zig");
 const core = @import("core.zig");
 const protocol = @import("../protocol.zig");
 const net = @import("../net.zig");
@@ -18,19 +19,12 @@ pub fn lookupUntil(self: *Client, host: protocol.Name, kind: protocol.RecordType
     var request = meter(self).begin(kind);
     errdefer |err| request.fail(err);
     try op.check();
-    const deadline = op.deadline;
     var resp = try core.queryMessage(self, host, kind, .{ .operation = op });
     if (resp.value.header.options.tc and self.transport == .udp and !self.is_multicast) {
         resp.deinit();
         try op.check();
         request.startFallback();
-        if (self.pool) |pool| {
-            resp = try core.pooledFallback(self, pool, host, kind, op);
-        } else {
-            const tcp = try core.connectWithDeadline(self.allocator, .{ .server = self.server, .transport = .tcp, .default_timeout_ms = deadline.milliseconds() }, deadline, self);
-            defer tcp.deinit();
-            resp = try core.queryMessage(tcp, host, kind, .{ .operation = op });
-        }
+        resp = try fallback.retry(self, host, kind, op);
     }
     errdefer resp.deinit();
     try op.check();
