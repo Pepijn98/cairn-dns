@@ -140,27 +140,63 @@ test "Concurrent multi-threaded TCP queries" {
     var mock = MockServer{};
     var srv = dns.Server.init(allocator, .{ .host = "127.0.0.1", .port = 0, .udp = false, .tcp = true }, dns.Handler.init(&mock, MockServer.handle));
     defer srv.deinit();
-    try srv.start();
+    srv.start() catch |err| {
+        std.debug.print("TCP server startup (bind/listen on 127.0.0.1:0) failed: {s}\n", .{@errorName(err)});
+        return err;
+    };
 
-    const c = try dns.Client.connectIp(allocator, "127.0.0.1", srv.tcp_port.?, .tcp);
+    const port = srv.tcp_port.?;
+    const c = dns.Client.connectIp(allocator, "127.0.0.1", port, .tcp) catch |err| {
+        std.debug.print("TCP client connect to 127.0.0.1:{d} failed: {s}\n", .{ port, @errorName(err) });
+        return err;
+    };
     defer c.deinit();
+    errdefer {
+        const snapshot = c.stats();
+        std.debug.print("TCP port={d} queries={d} sent={d} received={d} completed={d} timed_out={d} in_flight={d}\n", .{
+            port,                 snapshot.queries,          snapshot.tcp.sent,  snapshot.tcp.received,
+            snapshot.completed(), snapshot.outcomes.timeout, snapshot.in_flight,
+        });
+    }
 
     const Worker = struct {
-        fn run(client: *dns.Client, ok: *std.atomic.Value(usize)) void {
-            for (0..4) |_| {
-                const res = client.lookupAaaa("tcp.test", 0) catch return;
+        failure: ?anyerror = null,
+
+        fn run(self: *@This(), client: *dns.Client, id: usize) void {
+            for (1..5) |iteration| {
+                const res = client.lookupAaaa("tcp.test", 0) catch |err| {
+                    self.failure = err;
+                    std.debug.print("TCP worker {d}, lookup {d} failed: {s}\n", .{ id, iteration, @errorName(err) });
+                    return;
+                };
                 defer client.allocator.free(res);
-                if (res.len == 1) _ = ok.fetchAdd(1, .monotonic);
+                if (res.len != 1) {
+                    self.failure = error.UnexpectedAddressCount;
+                    std.debug.print("TCP worker {d}, lookup {d}: expected 1 address, found {d}\n", .{ id, iteration, res.len });
+                    return;
+                }
             }
         }
     };
 
-    var ok: std.atomic.Value(usize) = .init(0);
-    var threads: [4]std.Thread = undefined;
-    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Worker.run, .{ c, &ok });
-    for (&threads) |*t| t.join();
+    var workers: [4]Worker = @splat(.{});
+    {
+        var threads: [workers.len]std.Thread = undefined;
+        var started: usize = 0;
+        // Join even on partial startup, before reading stats or closing the client.
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&workers, 1..) |*worker, id| {
+            threads[started] = std.Thread.spawn(.{}, Worker.run, .{ worker, c, id }) catch |err| {
+                std.debug.print("TCP worker {d} spawn failed: {s}\n", .{ id, @errorName(err) });
+                return err;
+            };
+            started += 1;
+        }
+    }
+    for (workers) |worker| {
+        if (worker.failure) |err| return err;
+    }
 
-    try testing.expectEqual(@as(usize, 16), ok.load(.monotonic));
     const stats = c.stats();
     try testing.expectEqual(16, stats.queries);
     try testing.expectEqual(16, stats.query_types.aaaa);
