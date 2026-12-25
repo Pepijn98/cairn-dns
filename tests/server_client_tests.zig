@@ -30,6 +30,19 @@ const MockServer = struct {
         if (query.questions.len == 0) return dns.server.errorResponse(query, .format_error);
         const q = query.questions[0];
 
+        if (dns.protocol.namesEqual(q.name, "wrong.test")) {
+            const questions = try arena.dupe(dns.Question, query.questions);
+            questions[0].type = .aaaa;
+            return .{ .header = .{ .id = query.header.id, .options = .{ .qr = true } }, .questions = questions };
+        }
+        if (dns.protocol.namesEqual(q.name, "refused.test")) return dns.server.errorResponse(query, .refused);
+        if (dns.protocol.namesEqual(q.name, "empty.test")) return ok(arena, query, &.{});
+        if (dns.protocol.namesEqual(q.name, "alias.test")) return ok(arena, query, &.{
+            .{ .name = "other.test", .ttl = 1, .data = .{ .a = .{ 1, 2, 3, 4 } } },
+            .{ .name = "alias.test", .ttl = 1, .data = .{ .cname = "real.test" } },
+            .{ .name = "real.test", .class = .ch, .ttl = 1, .data = .{ .a = .{ 1, 2, 3, 5 } } },
+            .{ .name = "real.test", .ttl = 1, .data = .{ .a = .{ 127, 0, 0, 1 } } },
+        });
         if (q.type == .a and dns.protocol.namesEqual(q.name, "test.local")) {
             return ok(arena, query, &.{.{ .name = q.name, .ttl = 300, .data = .{ .a = .{ 127, 0, 0, 1 } } }});
         }
@@ -268,7 +281,12 @@ test "UDP truncation sets TC flag and handler error returns SERVFAIL" {
     try testing.expect(!full.value.header.options.tc);
     try testing.expectEqual(@as(usize, 40), full.value.answers.len);
 
+    const fallback = try udp_client.lookupA("big.example", 80);
+    defer allocator.free(fallback);
+    try testing.expectEqual(@as(usize, 40), fallback.len);
+
     mock.mode = .fail;
+    try testing.expectError(error.ServerFailure, udp_client.lookupA("fail.example", 80));
     var udp_err = try udp_client.query("fail.example", .a, .{});
     defer udp_err.deinit();
     try testing.expectEqual(dns.Rcode.server_failure, udp_err.value.header.options.rcode);
@@ -328,4 +346,56 @@ test "Query timeout and cancelAll" {
     defer t.join();
 
     try testing.expectError(error.Cancelled, c.query("cancel.example", .a, .{ .timeout_ms = 5_000 }));
+}
+
+test "validate echoed questions and distinguish DNS status, owner and class" {
+    var mock = MockServer{};
+    var server = dns.Server.init(testing.allocator, .{ .host = "127.0.0.1", .port = 0 }, dns.Handler.init(&mock, MockServer.handle));
+    defer server.deinit();
+    try server.start();
+    for ([_]dns.client.Transport{ .udp, .tcp }) |transport| {
+        const c = try dns.Client.connectIp(testing.allocator, "127.0.0.1", server.udp_port.?, transport);
+        defer c.deinit();
+        try testing.expectError(error.Timeout, c.query("wrong.test", .a, .{ .timeout_ms = 100 }));
+        try testing.expectError(error.NameError, c.lookupA("absent.test", 0));
+        try testing.expectError(error.Refused, c.lookupAaaa("refused.test", 0));
+        const empty = try c.lookupA("empty.test", 0);
+        defer testing.allocator.free(empty);
+        try testing.expectEqual(@as(usize, 0), empty.len);
+        const addresses = try c.lookupA("alias.test", 0);
+        defer testing.allocator.free(addresses);
+        try testing.expectEqual(@as(usize, 1), addresses.len);
+        try testing.expectEqual([4]u8{ 127, 0, 0, 1 }, dns.net.ipv4Octets(addresses[0]));
+    }
+}
+
+test "duplicate explicit ID leaves original request registered" {
+    const Worker = struct {
+        const msg = dns.Message{ .header = .{ .id = 73 }, .questions = &.{.{ .name = "test.local", .type = .a }} };
+        fn run(c: *dns.Client, ok: *bool) void {
+            var response = c.send(msg, .{ .timeout_ms = 2000 }) catch return;
+            defer response.deinit();
+            ok.* = response.value.header.options.rcode == .server_failure;
+        }
+    };
+    var mock = MockServer{ .mode = .silent };
+    var server = dns.Server.init(testing.allocator, .{ .host = "127.0.0.1", .port = 0 }, dns.Handler.init(&mock, MockServer.handle));
+    defer server.deinit();
+    try server.start();
+    const c = try dns.Client.connectIp(testing.allocator, "127.0.0.1", server.tcp_port.?, .tcp);
+    defer c.deinit();
+    var ok = false;
+    {
+        const t = try std.Thread.spawn(.{}, Worker.run, .{ c, &ok });
+        defer t.join();
+        for (0..1000) |_| {
+            c.cache_mutex.lock();
+            const ready = c.pending_unicast.contains(73);
+            c.cache_mutex.unlock();
+            if (ready) break;
+            std.Thread.sleep(std.time.ns_per_ms);
+        } else return error.NotRegistered;
+        try testing.expectError(error.TransactionInUse, c.send(Worker.msg, .{}));
+    }
+    try testing.expect(ok);
 }

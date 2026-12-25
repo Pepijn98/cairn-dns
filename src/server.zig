@@ -91,7 +91,7 @@ pub const Server = struct {
         self.running.store(true, .release);
         errdefer self.stop();
 
-        const bind_addr = try std.net.Address.parseIp(self.config.host, self.config.port);
+        var bind_addr = try std.net.Address.parseIp(self.config.host, self.config.port);
 
         if (self.config.udp) {
             const sock = try posix.socket(bind_addr.any.family, posix.SOCK.DGRAM, posix.IPPROTO.UDP);
@@ -107,6 +107,7 @@ pub const Server = struct {
         }
 
         if (self.config.tcp) {
+            if (self.udp_port) |port| bind_addr.setPort(port);
             const sock = try posix.socket(bind_addr.any.family, posix.SOCK.STREAM, posix.IPPROTO.TCP);
             errdefer net.closeSocket(sock);
 

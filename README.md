@@ -101,3 +101,16 @@ var srv = dns.Server.init(allocator, .{
 defer srv.deinit();
 try srv.start();
 ```
+
+### Response handling
+
+Unicast UDP uses a fresh connected socket per request. Generated IDs are randomized.
+Concurrent explicit requests with the same ID return `error.TransactionInUse`.
+Raw `query` exposes the DNS flags and response code. Typed lookups retry truncated
+UDP answers over TCP on the same port, follow CNAMEs within the answer section,
+and return errors such as `NameError`, `ServerFailure` and `Refused`. A successful
+response with no matching records yields an empty slice. With server port zero
+and both transports enabled, the server selects one port for both.
+
+In presentation names, escape literal dots as `\.` and backslashes as `\\`.
+The parser limits each message to 65535 wire bytes and a 4 MiB logical decode budget.

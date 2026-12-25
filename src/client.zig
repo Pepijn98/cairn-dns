@@ -15,6 +15,14 @@ pub const Error = error{
     ConnectionClosed,
     SocketError,
     NetworkError,
+    TransactionInUse,
+    NameError,
+    ServerFailure,
+    Refused,
+    FormatError,
+    NotImplemented,
+    ResponseError,
+    TruncatedResponse,
 } || protocol.ProtocolError;
 
 pub const Transport = enum {
@@ -38,6 +46,7 @@ pub const QueryOptions = struct {
 const reader_poll_ms: i32 = 25;
 
 const PendingQuery = struct {
+    request: protocol.Message,
     mutex: std.Thread.Mutex = .{},
     cond: std.Thread.Condition = .{},
     done: bool = false,
@@ -45,30 +54,30 @@ const PendingQuery = struct {
 };
 
 const PendingMulticast = struct {
+    request: protocol.Message,
     mutex: std.Thread.Mutex = .{},
     cond: std.Thread.Condition = .{},
     cancelled: bool = false,
     responses: std.ArrayList([]u8) = .empty,
 };
 
-/// Thread-safe UDP/TCP DNS client with background response demultiplexing by transaction ID.
+/// Per-query UDP sockets and a shared reader for TCP or multicast.
 /// Call `deinit()` when finished.
 pub const Client = struct {
     allocator: Allocator,
-    socket: posix.socket_t,
+    socket: ?posix.socket_t,
     server: std.net.Address,
     transport: Transport,
     default_timeout_ms: u64,
     is_multicast: bool,
 
-    next_id: std.atomic.Value(u16) = .init(0),
     closed: std.atomic.Value(bool) = .init(false),
     socket_closed: bool = false,
 
     write_mutex: std.Thread.Mutex = .{},
     cache_mutex: std.Thread.Mutex = .{},
     pending_unicast: std.AutoHashMapUnmanaged(u16, *PendingQuery) = .empty,
-    pending_multicast: std.AutoHashMapUnmanaged(u16, *PendingMulticast) = .empty,
+    pending_multicast: std.AutoHashMapUnmanaged(*PendingMulticast, void) = .empty,
 
     reader_thread: ?std.Thread = null,
 
@@ -121,6 +130,9 @@ pub const Client = struct {
         default_timeout_ms: u64,
         is_multicast: bool,
     ) Error!*Client {
+        // Unicast requests use independent connected UDP sockets (peer filtering
+        // and a fresh OS-selected source port for every concurrent request).
+        if (!is_multicast) return initWithSocket(allocator, null, server, .udp, default_timeout_ms, false);
         const family = server.any.family;
         const sock = posix.socket(family, posix.SOCK.DGRAM, posix.IPPROTO.UDP) catch return error.SocketError;
         errdefer net.closeSocket(sock);
@@ -140,7 +152,7 @@ pub const Client = struct {
 
     fn initWithSocket(
         allocator: Allocator,
-        sock: posix.socket_t,
+        sock: ?posix.socket_t,
         server: std.net.Address,
         transport: Transport,
         default_timeout_ms: u64,
@@ -158,7 +170,7 @@ pub const Client = struct {
             .is_multicast = is_multicast,
         };
 
-        self.reader_thread = std.Thread.spawn(.{}, readerLoop, .{self}) catch return error.NetworkError;
+        if (sock != null) self.reader_thread = std.Thread.spawn(.{}, readerLoop, .{self}) catch return error.NetworkError;
         return self;
     }
 
@@ -172,7 +184,7 @@ pub const Client = struct {
             self.reader_thread = null;
         }
         if (!self.socket_closed) {
-            net.closeSocket(self.socket);
+            if (self.socket) |sock| net.closeSocket(sock);
             self.socket_closed = true;
         }
     }
@@ -198,16 +210,23 @@ pub const Client = struct {
         record_type: protocol.RecordType,
         opts: QueryOptions,
     ) Error!protocol.Parsed(protocol.Message) {
-        const id = self.next_id.fetchAdd(1, .monotonic) +% 1;
         var flags: protocol.Options = if (self.is_multicast) .{} else .{ .rd = true };
         if (opts.options) |extra| flags = flags.merge(extra);
 
         const q = [_]protocol.Question{.{ .name = host, .type = record_type }};
-        const msg = protocol.Message{
-            .header = .{ .id = id, .options = flags },
+        var msg = protocol.Message{
+            .header = .{ .options = flags },
             .questions = &q,
         };
-        return self.send(msg, opts);
+        for (0..64) |_| {
+            msg.header.id = std.crypto.random.int(u16);
+            if (self.is_multicast and msg.header.id == 0) continue;
+            return self.send(msg, opts) catch |err| switch (err) {
+                error.TransactionInUse => continue,
+                else => return err,
+            };
+        }
+        return error.TransactionInUse;
     }
 
     /// Sends a DNS `Message` and returns the parsed matching response.
@@ -240,27 +259,31 @@ pub const Client = struct {
             else => return err,
         };
 
-        var pending: PendingQuery = .{};
+        var pending: PendingQuery = .{ .request = msg };
         const id = msg.header.id;
 
         {
             self.cache_mutex.lock();
             defer self.cache_mutex.unlock();
             if (self.closed.load(.acquire)) return error.Cancelled;
-            try self.pending_unicast.put(self.allocator, id, &pending);
+            const entry = try self.pending_unicast.getOrPut(self.allocator, id);
+            if (entry.found_existing) return error.TransactionInUse;
+            entry.value_ptr.* = &pending;
         }
 
-        self.writeEncoded(encoded) catch |err| {
+        defer {
             self.cache_mutex.lock();
-            const removed = self.pending_unicast.fetchRemove(id);
-            pending.mutex.lock();
-            if (removed == null and pending.done) {
-                if (pending.result) |res| {
-                    if (res) |bytes| self.allocator.free(bytes) else |_| {}
-                }
-            }
-            pending.mutex.unlock();
+            _ = self.pending_unicast.remove(id);
             self.cache_mutex.unlock();
+        }
+        if (self.socket == null) return self.exchangeUdp(&pending, encoded, opts.timeout_ms orelse self.default_timeout_ms);
+        self.writeEncoded(encoded) catch |err| {
+            pending.mutex.lock();
+            defer pending.mutex.unlock();
+            pending.done = true;
+            if (pending.result) |res| {
+                if (res) |bytes| self.allocator.free(bytes) else |_| {}
+            }
             return err;
         };
 
@@ -275,20 +298,48 @@ pub const Client = struct {
                 error.Timeout => break,
             };
         }
-        pending.mutex.unlock();
+        defer pending.mutex.unlock();
+        if (!pending.done) {
+            pending.done = true;
+            return error.Timeout;
+        }
+        return pending.result orelse error.Cancelled;
+    }
 
-        // Synchronize removal under `cache_mutex` before `pending` leaves stack scope.
-        self.cache_mutex.lock();
-        _ = self.pending_unicast.fetchRemove(id);
-        pending.mutex.lock();
-        const done = pending.done;
-        const result = pending.result;
-        pending.result = null;
-        pending.mutex.unlock();
-        self.cache_mutex.unlock();
+    fn exchangeUdp(self: *Client, pending: *PendingQuery, encoded: []const u8, timeout_ms: u64) Error![]u8 {
+        const sock = posix.socket(self.server.any.family, posix.SOCK.DGRAM, posix.IPPROTO.UDP) catch return error.SocketError;
+        defer net.closeSocket(sock);
+        net.disableUdpConnReset(sock);
+        posix.connect(sock, &self.server.any, self.server.getOsSockLen()) catch return error.NetworkError;
+        const n = posix.sendto(sock, encoded, 0, null, 0) catch return error.NetworkError;
+        if (n != encoded.len) return error.NetworkError;
+        const deadline = nowNs() +| (timeout_ms *| std.time.ns_per_ms);
+        var buf: [65535]u8 = undefined;
+        while (true) {
+            pending.mutex.lock();
+            const cancelled = pending.done;
+            pending.mutex.unlock();
+            if (cancelled) return error.Cancelled;
+            const left = deadline -| nowNs();
+            if (left == 0) return error.Timeout;
+            const ms: i32 = @intCast(@min(reader_poll_ms, 1 + (left - 1) / std.time.ns_per_ms));
+            if (!(net.waitReadable(sock, ms) catch return error.NetworkError)) continue;
+            const len = net.recv(sock, &buf, 0) catch return error.NetworkError;
+            if (matches(pending.request, buf[0..len])) return self.allocator.dupe(u8, buf[0..len]);
+        }
+    }
 
-        if (!done) return error.Timeout;
-        return result orelse error.Cancelled;
+    fn matches(request: protocol.Message, packet: []const u8) bool {
+        var reader = protocol.Reader.init(packet);
+        const h = reader.readHeader() catch return false;
+        if (!h.options.qr or h.id != request.header.id or h.options.opcode != request.header.options.opcode or h.question_count != request.questions.len) return false;
+        var storage: [512]u8 = undefined;
+        for (request.questions) |q| {
+            var fba = std.heap.FixedBufferAllocator.init(&storage);
+            const echoed = reader.readQuestion(fba.allocator()) catch return false;
+            if (echoed.type != q.type or echoed.class != q.class or !protocol.namesEqual(echoed.name, q.name)) return false;
+        }
+        return true;
     }
 
     /// Sends a multicast DNS message and collects all responses received within `timeout_ms`.
@@ -310,23 +361,23 @@ pub const Client = struct {
             else => return err,
         };
 
-        var pending: PendingMulticast = .{};
+        if (!self.is_multicast) return error.InvalidMessage;
+        var pending: PendingMulticast = .{ .request = msg };
         defer {
             for (pending.responses.items) |buf| self.allocator.free(buf);
             pending.responses.deinit(self.allocator);
         }
 
-        const id = msg.header.id;
         {
             self.cache_mutex.lock();
             defer self.cache_mutex.unlock();
             if (self.closed.load(.acquire)) return error.Cancelled;
-            try self.pending_multicast.put(self.allocator, id, &pending);
+            try self.pending_multicast.put(self.allocator, &pending, {});
         }
 
         self.writeEncoded(encoded) catch |err| {
             self.cache_mutex.lock();
-            _ = self.pending_multicast.fetchRemove(id);
+            _ = self.pending_multicast.remove(&pending);
             self.cache_mutex.unlock();
             return err;
         };
@@ -344,7 +395,7 @@ pub const Client = struct {
         pending.mutex.unlock();
 
         self.cache_mutex.lock();
-        _ = self.pending_multicast.fetchRemove(id);
+        _ = self.pending_multicast.remove(&pending);
         pending.mutex.lock();
         const raw_count = pending.responses.items.len;
         pending.mutex.unlock();
@@ -357,7 +408,7 @@ pub const Client = struct {
         var parsed_list: std.ArrayList(protocol.Message) = .empty;
         try parsed_list.ensureTotalCapacity(aa, raw_count);
         for (pending.responses.items) |raw| {
-            const parsed = protocol.Message.parseArena(aa, raw) catch continue;
+            const parsed = try protocol.Message.parseArena(aa, raw);
             try parsed_list.append(aa, parsed);
         }
 
@@ -373,7 +424,7 @@ pub const Client = struct {
         switch (self.transport) {
             .udp => {
                 const n = posix.sendto(
-                    self.socket,
+                    self.socket.?,
                     encoded,
                     0,
                     &self.server.any,
@@ -384,15 +435,63 @@ pub const Client = struct {
             .tcp => {
                 const framed = try protocol.encodeFrame(self.allocator, encoded);
                 defer self.allocator.free(framed);
-                net.sendAll(self.socket, framed) catch return error.NetworkError;
+                net.sendAll(self.socket.?, framed) catch return error.NetworkError;
             },
         }
+    }
+
+    fn relevant(msg: protocol.Message, resp: protocol.Message) bool {
+        for (msg.questions) |q| {
+            for (resp.answers) |rec| {
+                if (protocol.namesEqual(q.name, rec.name) and (q.type == .any or rec.data.recordType() == q.type or rec.data == .cname)) return true;
+            }
+        }
+        return msg.questions.len == 0;
+    }
+
+    /// Keep raw query semantics intact. Only typed lookups interpret DNS status.
+    fn lookup(self: *Client, host: protocol.Name, kind: protocol.RecordType) Error!protocol.Parsed(protocol.Message) {
+        var resp = try self.query(host, kind, .{});
+        if (resp.value.header.options.tc and self.transport == .udp and !self.is_multicast) {
+            resp.deinit();
+            const tcp = try connect(self.allocator, .{ .server = self.server, .transport = .tcp, .default_timeout_ms = self.default_timeout_ms });
+            defer tcp.deinit();
+            resp = try tcp.query(host, kind, .{});
+        }
+        errdefer resp.deinit();
+        const flags = resp.value.header.options;
+        if (flags.tc) return error.TruncatedResponse;
+        switch (flags.rcode) {
+            .no_error => {},
+            .name_error => return error.NameError,
+            .server_failure => return error.ServerFailure,
+            .refused => return error.Refused,
+            .format_error => return error.FormatError,
+            .not_implemented => return error.NotImplemented,
+            else => return error.ResponseError,
+        }
+        var owner = host;
+        for (0..16) |_| {
+            for (resp.value.answers) |rec| {
+                if (rec.class == .in and rec.data == .cname and protocol.namesEqual(owner, rec.name)) {
+                    owner = rec.data.cname;
+                    break;
+                }
+            } else break;
+        } else return error.InvalidMessage;
+        var filtered: std.ArrayList(protocol.Record) = .empty;
+        for (resp.value.answers) |rec| {
+            if (rec.class == .in and rec.data.recordType() == kind and protocol.namesEqual(owner, rec.name))
+                try filtered.append(resp.arena.allocator(), rec);
+        }
+        resp.value.answers = filtered.items;
+        return resp;
     }
 
     /// Resolves A records for `host` into socket addresses with `port`.
     /// Caller owns the returned slice and frees it with `allocator.free`.
     pub fn lookupA(self: *Client, host: protocol.Name, port: u16) Error![]std.net.Address {
-        var resp = try self.query(host, .a, .{});
+        var resp = try self.lookup(host, .a);
         defer resp.deinit();
 
         var out: std.ArrayList(std.net.Address) = .empty;
@@ -408,7 +507,7 @@ pub const Client = struct {
     /// Resolves AAAA records for `host` into socket addresses with `port`.
     /// Caller owns the returned slice and frees it with `allocator.free`.
     pub fn lookupAaaa(self: *Client, host: protocol.Name, port: u16) Error![]std.net.Address {
-        var resp = try self.query(host, .aaaa, .{});
+        var resp = try self.lookup(host, .aaaa);
         defer resp.deinit();
 
         var out: std.ArrayList(std.net.Address) = .empty;
@@ -423,7 +522,7 @@ pub const Client = struct {
 
     /// Returns raw SRV records as received without RFC 2782 ordering or dot-target handling.
     pub fn lookupSrv(self: *Client, host: protocol.Name) Error!protocol.Parsed([]protocol.Srv) {
-        var resp = try self.query(host, .srv, .{});
+        var resp = try self.lookup(host, .srv);
         errdefer resp.deinit();
         const aa = resp.arena.allocator();
 
@@ -441,7 +540,7 @@ pub const Client = struct {
         self: *Client,
         host: protocol.Name,
     ) (Error || error{ServiceUnavailable})!protocol.Parsed([]srv.Resolved) {
-        var resp = try self.query(host, .srv, .{});
+        var resp = try self.lookup(host, .srv);
         defer resp.deinit();
 
         var arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -476,9 +575,9 @@ pub const Client = struct {
         }
 
         for (plan.targets_needing_lookup) |target| {
-            var a_resp = try self.query(target, .a, .{});
+            var a_resp = try self.lookup(target, .a);
             defer a_resp.deinit();
-            var aaaa_resp = try self.query(target, .aaaa, .{});
+            var aaaa_resp = try self.lookup(target, .aaaa);
             defer aaaa_resp.deinit();
 
             const gop = try plan.addresses_by_target.getOrPut(aa, target);
@@ -567,7 +666,7 @@ pub const Client = struct {
 
     /// Requests NS records for `domain`.
     pub fn lookupNs(self: *Client, domain: protocol.Name) Error!protocol.Parsed([]protocol.Name) {
-        var resp = try self.query(domain, .ns, .{});
+        var resp = try self.lookup(domain, .ns);
         errdefer resp.deinit();
         const aa = resp.arena.allocator();
 
@@ -580,7 +679,7 @@ pub const Client = struct {
 
     /// Requests SOA records for `domain`.
     pub fn lookupSoa(self: *Client, domain: protocol.Name) Error!protocol.Parsed([]protocol.Soa) {
-        var resp = try self.query(domain, .soa, .{});
+        var resp = try self.lookup(domain, .soa);
         errdefer resp.deinit();
         const aa = resp.arena.allocator();
 
@@ -608,7 +707,7 @@ pub const Client = struct {
     }
 
     fn lookupPtr(self: *Client, domain: protocol.Name) Error!protocol.Parsed([]protocol.Name) {
-        var resp = try self.query(domain, .ptr, .{});
+        var resp = try self.lookup(domain, .ptr);
         errdefer resp.deinit();
         const aa = resp.arena.allocator();
 
@@ -629,13 +728,13 @@ pub const Client = struct {
     fn udpReaderLoop(self: *Client) void {
         var buf: [65536]u8 = undefined;
         while (!self.closed.load(.acquire)) {
-            const readable = net.waitReadable(self.socket, reader_poll_ms) catch {
+            const readable = net.waitReadable(self.socket.?, reader_poll_ms) catch {
                 if (self.closed.load(.acquire)) break;
                 continue;
             };
             if (!readable or self.closed.load(.acquire)) continue;
 
-            const n = net.recvFrom(self.socket, &buf, 0, null, null) catch |err| switch (err) {
+            const n = net.recvFrom(self.socket.?, &buf, 0, null, null) catch |err| switch (err) {
                 error.WouldBlock, error.ConnectionResetByPeer => continue,
                 else => {
                     if (self.closed.load(.acquire)) break;
@@ -653,13 +752,13 @@ pub const Client = struct {
 
         var buf: [8192]u8 = undefined;
         while (!self.closed.load(.acquire)) {
-            const readable = net.waitReadable(self.socket, reader_poll_ms) catch {
+            const readable = net.waitReadable(self.socket.?, reader_poll_ms) catch {
                 self.failAllPending(error.NetworkError);
                 break;
             };
             if (!readable or self.closed.load(.acquire)) continue;
 
-            const n = net.recv(self.socket, &buf, 0) catch |err| switch (err) {
+            const n = net.recv(self.socket.?, &buf, 0) catch |err| switch (err) {
                 error.WouldBlock => continue,
                 else => {
                     if (!self.closed.load(.acquire)) self.failAllPending(error.ConnectionClosed);
@@ -696,32 +795,22 @@ pub const Client = struct {
         defer self.cache_mutex.unlock();
 
         // RFC 6762 §18.1: mDNS responses have ID=0, so deliver them to all pending multicast queries.
-        var handled_by_multicast = false;
-        if (id == 0) {
-            if (self.pending_multicast.count() > 0) {
-                var it = self.pending_multicast.valueIterator();
-                while (it.next()) |mq_ptr| {
-                    const mq = mq_ptr.*;
-                    const copy = self.allocator.dupe(u8, packet) catch continue;
-                    mq.mutex.lock();
-                    mq.responses.append(self.allocator, copy) catch self.allocator.free(copy);
-                    mq.mutex.unlock();
-                }
-                handled_by_multicast = true;
-            }
-        } else if (self.pending_multicast.get(id)) |mq| {
-            if (self.allocator.dupe(u8, packet)) |copy| {
+        if (self.is_multicast) {
+            var response = protocol.Message.parse(self.allocator, packet) catch return;
+            defer response.deinit();
+            var it = self.pending_multicast.keyIterator();
+            while (it.next()) |ptr| {
+                const mq = ptr.*;
+                if (id != 0 and mq.request.header.id != id) continue;
+                if (!relevant(mq.request, response.value)) continue;
+                const copy = self.allocator.dupe(u8, packet) catch continue;
                 mq.mutex.lock();
                 mq.responses.append(self.allocator, copy) catch self.allocator.free(copy);
                 mq.mutex.unlock();
-            } else |_| {}
-            handled_by_multicast = true;
+            }
         }
-
-        if (handled_by_multicast) return;
-
-        if (self.pending_unicast.fetchRemove(id)) |kv| {
-            const q = kv.value;
+        if (self.pending_unicast.get(id)) |q| {
+            if (!self.is_multicast and !matches(q.request, packet)) return;
             const copy = self.allocator.dupe(u8, packet) catch null;
             q.mutex.lock();
             if (!q.done) {
@@ -753,9 +842,8 @@ pub const Client = struct {
             }
             q.mutex.unlock();
         }
-        self.pending_unicast.clearRetainingCapacity();
 
-        var mc_it = self.pending_multicast.valueIterator();
+        var mc_it = self.pending_multicast.keyIterator();
         while (mc_it.next()) |mq_ptr| {
             const mq = mq_ptr.*;
             mq.mutex.lock();
@@ -763,7 +851,6 @@ pub const Client = struct {
             mq.cond.signal();
             mq.mutex.unlock();
         }
-        self.pending_multicast.clearRetainingCapacity();
     }
 };
 

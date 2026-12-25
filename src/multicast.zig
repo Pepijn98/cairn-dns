@@ -32,18 +32,18 @@ pub const MulticastClient = struct {
 
         if (use_ipv6) {
             const iface_index: u32 = if (config.interface) |iface| iface.index else 0;
-            net.joinMulticastGroupV6(inner.socket, mcast_addr.in6.sa.addr, iface_index) catch return error.SocketError;
+            net.joinMulticastGroupV6(inner.socket.?, mcast_addr.in6.sa.addr, iface_index) catch return error.SocketError;
             if (config.interface != null) {
-                net.setIPv6MulticastIF(inner.socket, iface_index) catch return error.SocketError;
+                net.setIPv6MulticastIF(inner.socket.?, iface_index) catch return error.SocketError;
             }
         } else {
             const iface_ip: [4]u8 = if (config.interface) |iface|
                 net.ipv4Octets(iface.address)
             else
                 .{ 0, 0, 0, 0 };
-            net.joinMulticastGroupV4(inner.socket, net.ipv4Octets(mcast_addr), iface_ip) catch return error.SocketError;
+            net.joinMulticastGroupV4(inner.socket.?, net.ipv4Octets(mcast_addr), iface_ip) catch return error.SocketError;
             if (config.interface != null) {
-                net.setIPMulticastIF(inner.socket, iface_ip) catch return error.SocketError;
+                net.setIPMulticastIF(inner.socket.?, iface_ip) catch return error.SocketError;
             }
         }
 
@@ -106,14 +106,14 @@ pub const MulticastClient = struct {
     }
 
     pub fn ipv4MulticastIf(self: *const MulticastClient) ![4]u8 {
-        return net.getIPMulticastIF(self.inner.socket);
+        return net.getIPMulticastIF(self.inner.socket.?);
     }
 
     pub fn ipv6MulticastIf(self: *const MulticastClient) !u32 {
-        return net.getIPv6MulticastIF(self.inner.socket);
+        return net.getIPv6MulticastIF(self.inner.socket.?);
     }
 
     pub fn localPort(self: *const MulticastClient) !u16 {
-        return net.localPort(self.inner.socket);
+        return net.localPort(self.inner.socket.?);
     }
 };

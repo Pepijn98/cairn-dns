@@ -120,3 +120,40 @@ test "MulticastClient query uses non-zero ID and rd=false" {
     try testing.expect(resp.value.header.options.qr);
     try testing.expect(resp.value.header.id != 0);
 }
+
+test "simultaneous zero-ID multicast requests receive their own answers" {
+    const Worker = struct {
+        fn run(mc: *dns.MulticastClient, name: []const u8, ok: *bool) void {
+            var responses = mc.queryMulticast(name, .ptr, .{}) catch return;
+            defer responses.deinit();
+            ok.* = responses.value.len == 1 and dns.protocol.namesEqual(name, responses.value[0].answers[0].name);
+        }
+    };
+    const sock = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM, posix.IPPROTO.UDP);
+    defer dns.net.closeSocket(sock);
+    var addr = try std.net.Address.parseIp("127.0.0.1", 0);
+    try posix.bind(sock, &addr.any, addr.getOsSockLen());
+    addr.setPort(try dns.net.localPort(sock));
+    const mc = try dns.MulticastClient.connectToAddress(testing.allocator, addr, 400);
+    defer mc.deinit();
+    const names = [_][]const u8{ "a.local", "b.local" };
+    var ok = [_]bool{ false, false };
+    {
+        const a = try std.Thread.spawn(.{}, Worker.run, .{ mc, names[0], &ok[0] });
+        defer a.join();
+        const b = try std.Thread.spawn(.{}, Worker.run, .{ mc, names[1], &ok[1] });
+        defer b.join();
+        var peer: std.net.Address = undefined;
+        var len: posix.socklen_t = @sizeOf(std.net.Address);
+        var buf: [512]u8 = undefined;
+        for (0..2) |_| {
+            try testing.expect(try dns.net.waitReadable(sock, 1000));
+            _ = try dns.net.recvFrom(sock, &buf, 0, &peer.any, &len);
+        }
+        for (names) |name| {
+            const response = dns.Message{ .header = .{ .options = .{ .qr = true } }, .answers = &.{.{ .name = name, .ttl = 60, .data = .{ .ptr = "printer.local" } }} };
+            _ = try posix.sendto(sock, try response.encodeInto(&buf), 0, &peer.any, len);
+        }
+    }
+    try testing.expect(ok[0] and ok[1]);
+}

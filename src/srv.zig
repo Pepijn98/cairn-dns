@@ -162,6 +162,7 @@ pub const AdditionalPlan = struct {
     ) Allocator.Error!AdditionalPlan {
         var map: std.StringHashMapUnmanaged(std.ArrayList(IpBytes)) = .empty;
         for (additionals) |rec| {
+            if (rec.class != .in) continue;
             const ip: IpBytes = switch (rec.data) {
                 .a => |octets| .{ .v4 = octets },
                 .aaaa => |addr| .{ .v6 = addr },
