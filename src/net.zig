@@ -150,6 +150,14 @@ pub fn recv(sock: posix.socket_t, buf: []u8, flags: u32) !usize {
 pub const Deadline = struct {
     start: std.time.Instant,
     ns: u64,
+    /// Borrowed for the duration of a synchronous operation.
+    generation: ?*const std.atomic.Value(u64) = null,
+    expected_generation: u64 = 0,
+
+    pub fn cancelled(self: Deadline) bool {
+        const generation = self.generation orelse return false;
+        return generation.load(.acquire) != self.expected_generation;
+    }
 
     pub fn init(ms: u64) Deadline {
         return .{ .start = std.time.Instant.now() catch unreachable, .ns = ms *| std.time.ns_per_ms };
@@ -163,7 +171,8 @@ pub const Deadline = struct {
         const left = self.remaining();
         return if (left == 0) 0 else 1 + (left - 1) / std.time.ns_per_ms;
     }
-    pub fn pollMs(self: Deadline) error{Timeout}!i32 {
+    pub fn pollMs(self: Deadline) error{ Timeout, Cancelled }!i32 {
+        if (self.cancelled()) return error.Cancelled;
         const ms = self.milliseconds();
         if (ms == 0) return error.Timeout;
         return @intCast(@min(ms, 25));
@@ -176,10 +185,12 @@ pub fn waitWritable(sock: posix.socket_t, deadline: Deadline) !bool {
 }
 
 pub fn connectUntil(sock: posix.socket_t, addr: std.net.Address, deadline: Deadline) !void {
+    if (deadline.cancelled()) return error.Cancelled;
     if (deadline.remaining() == 0) return error.Timeout;
     posix.connect(sock, &addr.any, addr.getOsSockLen()) catch |err| switch (err) {
         error.WouldBlock => {
             while (!try waitWritable(sock, deadline)) {}
+            if (deadline.cancelled()) return error.Cancelled;
             var status: c_int = 0;
             try getSockOpt(sock, posix.SOL.SOCKET, posix.SO.ERROR, std.mem.asBytes(&status));
             if (status != 0) return error.NetworkError;
@@ -194,6 +205,7 @@ pub fn writeUntil(sock: posix.socket_t, data: []const u8, dest: ?std.net.Address
     var sent: usize = 0;
     while (sent < data.len) {
         if (active.load(.acquire) != expected) return error.Cancelled;
+        if (deadline.cancelled()) return error.Cancelled;
         if (deadline.remaining() == 0) return error.Timeout;
         const n = posix.sendto(sock, data[sent..], 0, if (dest) |*addr| &addr.any else null, if (dest) |addr| addr.getOsSockLen() else 0) catch |err| switch (err) {
             error.WouldBlock => {

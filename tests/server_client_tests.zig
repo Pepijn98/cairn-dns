@@ -559,3 +559,66 @@ test "UDP rate window admits one request then drops excess work" {
     var next = try c.query("test.local", .a, .{ .timeout_ms = 500 });
     defer next.deinit();
 }
+
+const CooperativeHandler = struct {
+    entered: std.Thread.ResetEvent = .{},
+    stopped: std.atomic.Value(bool) = .init(false),
+    fallback: bool,
+    fn handle(self: *CooperativeHandler, _: std.mem.Allocator, q: dns.Message, ctx: dns.RequestContext) anyerror!dns.Message {
+        if (self.fallback and ctx.transport == .udp) {
+            return .{ .header = .{ .id = q.header.id, .options = .{ .qr = true, .tc = true } }, .questions = q.questions };
+        }
+        self.entered.set();
+        const guard = dns.net.Deadline.init(2500);
+        while (!ctx.cancelled() and guard.remaining() > 0) std.Thread.sleep(std.time.ns_per_ms);
+        self.stopped.store(ctx.cancelled(), .release);
+        return error.Cancelled;
+    }
+};
+
+test "cancelAll propagates into an active TCP fallback and stop joins cooperative handler" {
+    const Worker = struct {
+        fn run(client: *dns.Client, done: *std.Thread.ResetEvent, cancelled: *bool) void {
+            defer done.set();
+            const addresses = client.lookupA("test.local", 80) catch |err| {
+                cancelled.* = err == error.Cancelled;
+                return;
+            };
+            client.allocator.free(addresses);
+        }
+    };
+    var handler = CooperativeHandler{ .fallback = true };
+    var server = dns.Server.init(testing.allocator, .{ .port = 0 }, dns.Handler.init(&handler, CooperativeHandler.handle));
+    defer server.deinit();
+    try server.start();
+    const c = try dns.Client.connectIp(testing.allocator, "127.0.0.1", server.udp_port.?, .udp);
+    defer c.deinit();
+    var done: std.Thread.ResetEvent = .{};
+    var cancelled = false;
+    const t = try std.Thread.spawn(.{}, Worker.run, .{ c, &done, &cancelled });
+    defer t.join();
+    try handler.entered.timedWait(2 * std.time.ns_per_s);
+    c.cancelAll();
+    try done.timedWait(std.time.ns_per_s);
+    try testing.expect(cancelled);
+    // A new request on the same client uses the next generation.
+    var fresh = try c.query("test.local", .a, .{ .timeout_ms = 500 });
+    defer fresh.deinit();
+    try testing.expect(fresh.value.header.options.tc);
+    server.stop();
+    try testing.expect(handler.stopped.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), server.tcpWorkerCount());
+}
+
+test "shutdown signals cooperative UDP handlers" {
+    var handler = CooperativeHandler{ .fallback = false };
+    var server = dns.Server.init(testing.allocator, .{ .port = 0, .tcp = false }, dns.Handler.init(&handler, CooperativeHandler.handle));
+    defer server.deinit();
+    try server.start();
+    const c = try dns.Client.connectIp(testing.allocator, "127.0.0.1", server.udp_port.?, .udp);
+    defer c.deinit();
+    try testing.expectError(error.Timeout, c.query("test.local", .a, .{ .timeout_ms = 100 }));
+    try handler.entered.timedWait(std.time.ns_per_s);
+    server.stop();
+    try testing.expect(handler.stopped.load(.acquire));
+}

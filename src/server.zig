@@ -13,6 +13,14 @@ pub const Transport = enum {
 pub const RequestContext = struct {
     remote_address: std.net.Address,
     transport: Transport,
+    running: ?*const std.atomic.Value(bool) = null,
+
+    /// Valid only during handle(). Long-running handlers should poll this
+    /// flag and use bounded waits for any external work.
+    pub fn cancelled(self: RequestContext) bool {
+        const flag = self.running orelse return false;
+        return !flag.load(.acquire);
+    }
 };
 
 /// Query handler interface (matches `std.Random.init` style).
@@ -244,7 +252,7 @@ pub const Server = struct {
         const query = protocol.Message.parseArena(aa, packet) catch return;
         if (!query.header.options.isQuestion()) return;
 
-        const ctx = RequestContext{ .remote_address = remote, .transport = .udp };
+        const ctx = RequestContext{ .running = &self.running, .remote_address = remote, .transport = .udp };
         const response = self.handler.handle(aa, query, ctx) catch errorResponse(query, .server_failure);
         // Never serialize more than the configured payload budget. Drop the
         // reply if even the header and echoed questions cannot fit.
@@ -325,7 +333,7 @@ pub const Server = struct {
                 const query = protocol.Message.parseArena(aa, frame) catch return;
                 if (!query.header.options.isQuestion()) continue;
 
-                const ctx = RequestContext{ .remote_address = remote, .transport = .tcp };
+                const ctx = RequestContext{ .running = &self.running, .remote_address = remote, .transport = .tcp };
                 const response = self.handler.handle(aa, query, ctx) catch errorResponse(query, .server_failure);
                 const resp_bytes = response.encodeAlloc(aa) catch return;
                 const framed = protocol.encodeFrame(aa, resp_bytes) catch return;

@@ -43,11 +43,10 @@ pub const Config = struct {
 /// Shared across each lookup, follow-up query and cooperative connector.
 pub const Operation = struct {
     client: *Client,
-    epoch: u64,
     deadline: net.Deadline,
 
     pub fn check(self: Operation) error{ Timeout, Cancelled }!void {
-        if (self.client.closed.load(.acquire) or self.client.cancel_epoch.load(.acquire) != self.epoch) return error.Cancelled;
+        if (self.client.closed.load(.acquire) or self.deadline.cancelled()) return error.Cancelled;
         if (self.deadline.remaining() == 0) return error.Timeout;
     }
 };
@@ -57,6 +56,8 @@ pub const QueryOptions = struct {
     options: ?protocol.Options = null,
     /// Per-query timeout in milliseconds. Defaults to `Config.default_timeout_ms`.
     timeout_ms: ?u64 = null,
+    /// A shared operation takes precedence over a new per-query timer.
+    operation: ?Operation = null,
 };
 
 const reader_poll_ms: i32 = 25;
@@ -116,13 +117,17 @@ pub const Client = struct {
 
     /// Connects using a `Config`.
     pub fn connect(allocator: Allocator, config: Config) Error!*Client {
+        return connectWithDeadline(allocator, config, net.Deadline.init(config.default_timeout_ms));
+    }
+
+    fn connectWithDeadline(allocator: Allocator, config: Config, deadline: net.Deadline) Error!*Client {
         const client = try switch (config.transport) {
             .udp => createUdp(allocator, config.server, config.default_timeout_ms, false),
             .tcp => blk: {
                 const sock = posix.socket(config.server.any.family, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, posix.IPPROTO.TCP) catch return error.SocketError;
                 errdefer net.closeSocket(sock);
                 net.setKeepAlive(sock);
-                net.connectUntil(sock, config.server, net.Deadline.init(config.default_timeout_ms)) catch |err| return ioError(err);
+                net.connectUntil(sock, config.server, deadline) catch |err| return ioError(err);
                 break :blk initWithSocket(allocator, sock, config.server, .tcp, config.default_timeout_ms, false);
             },
         };
@@ -131,7 +136,10 @@ pub const Client = struct {
     }
 
     fn operation(self: *Client) Operation {
-        return .{ .client = self, .epoch = self.cancel_epoch.load(.acquire), .deadline = net.Deadline.init(self.default_timeout_ms) };
+        var deadline = net.Deadline.init(self.default_timeout_ms);
+        deadline.generation = &self.cancel_epoch;
+        deadline.expected_generation = self.cancel_epoch.load(.acquire);
+        return .{ .client = self, .deadline = deadline };
     }
 
     /// Connects to an IP string and port (typically `53`).
@@ -243,7 +251,6 @@ pub const Client = struct {
 
     /// Fails all in-flight queries with `error.Cancelled`.
     pub fn cancelAll(self: *Client) void {
-        _ = self.cancel_epoch.fetchAdd(1, .acq_rel);
         self.failAllPending(error.Cancelled);
     }
 
@@ -290,7 +297,7 @@ pub const Client = struct {
         msg: protocol.Message,
         opts: QueryOptions,
     ) Error![]u8 {
-        const deadline = net.Deadline.init(opts.timeout_ms orelse self.default_timeout_ms);
+        const deadline = if (opts.operation) |op| op.deadline else net.Deadline.init(opts.timeout_ms orelse self.default_timeout_ms);
         var stack_buf: [512]u8 = undefined;
         var heap_buf: ?[]u8 = null;
         defer if (heap_buf) |b| self.allocator.free(b);
@@ -312,6 +319,7 @@ pub const Client = struct {
             defer self.cache_mutex.unlock();
             if (self.closed.load(.acquire)) return error.Cancelled;
             if (self.disconnected.load(.acquire)) return error.ConnectionClosed;
+            if (opts.operation) |op| try op.check();
             const entry = try self.pending_unicast.getOrPut(self.allocator, id);
             if (entry.found_existing) return error.TransactionInUse;
             entry.value_ptr.* = &pending;
@@ -334,17 +342,22 @@ pub const Client = struct {
         };
 
         pending.mutex.lock();
+        defer pending.mutex.unlock();
         while (!pending.done) {
             const left = deadline.remaining();
-            if (left == 0) break;
-            pending.cond.timedWait(&pending.mutex, left) catch |err| switch (err) {
-                error.Timeout => break,
+            if (deadline.cancelled() or left == 0) {
+                pending.done = true;
+                return if (deadline.cancelled()) error.Cancelled else error.Timeout;
+            }
+            // A fallback has its own condition variable. Bound the wait
+            // so cancellation on the parent reaches this child as well.
+            const wait = if (deadline.generation != null and deadline.generation != &self.cancel_epoch)
+                @min(left, reader_poll_ms * std.time.ns_per_ms)
+            else
+                left;
+            pending.cond.timedWait(&pending.mutex, wait) catch |err| switch (err) {
+                error.Timeout => continue,
             };
-        }
-        defer pending.mutex.unlock();
-        if (!pending.done) {
-            pending.done = true;
-            return error.Timeout;
         }
         return pending.result orelse error.Cancelled;
     }
@@ -483,6 +496,7 @@ pub const Client = struct {
 
     fn writeEncoded(self: *Client, encoded: []const u8, deadline: net.Deadline, stop: *const std.atomic.Value(bool)) Error!void {
         while (!self.write_mutex.tryLock()) {
+            if (deadline.cancelled()) return error.Cancelled;
             if (stop.load(.acquire)) return error.Cancelled;
             if (self.closed.load(.acquire)) return error.Cancelled;
             const left = deadline.remaining();
@@ -523,13 +537,13 @@ pub const Client = struct {
     fn lookupUntil(self: *Client, host: protocol.Name, kind: protocol.RecordType, op: Operation) Error!protocol.Parsed(protocol.Message) {
         try op.check();
         const deadline = op.deadline;
-        var resp = try self.query(host, kind, .{ .timeout_ms = deadline.milliseconds() });
+        var resp = try self.query(host, kind, .{ .operation = op });
         if (resp.value.header.options.tc and self.transport == .udp and !self.is_multicast) {
             resp.deinit();
             try op.check();
-            const tcp = try connect(self.allocator, .{ .server = self.server, .transport = .tcp, .default_timeout_ms = deadline.milliseconds() });
+            const tcp = try connectWithDeadline(self.allocator, .{ .server = self.server, .transport = .tcp, .default_timeout_ms = deadline.milliseconds() }, deadline);
             defer tcp.deinit();
-            resp = try tcp.query(host, kind, .{ .timeout_ms = deadline.milliseconds() });
+            resp = try tcp.query(host, kind, .{ .operation = op });
         }
         errdefer resp.deinit();
         try op.check();
@@ -961,6 +975,9 @@ pub const Client = struct {
         self.cache_mutex.lock();
         defer self.cache_mutex.unlock();
 
+        // Change generations under the registration lock. New operations
+        // cannot enter this cancellation pass after observing the new epoch.
+        if (err == error.Cancelled) _ = self.cancel_epoch.fetchAdd(1, .acq_rel);
         var it = self.pending_unicast.valueIterator();
         while (it.next()) |q_ptr| {
             const q = q_ptr.*;

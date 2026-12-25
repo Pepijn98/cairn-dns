@@ -198,3 +198,16 @@ refer to an earlier label boundary known to the reader. Unknown RDATA stays
 opaque. For legacy inputs, explicitly use `Message.parseWithMode(allocator, bytes, .compatible)`
 or `parseArenaWithMode`. Compatibility mode permits trailing bytes and unverified
 in-packet pointer targets while retaining bounds, jump and allocation checks.
+
+### Cooperative cancellation
+
+Typed lookups share their parent's cancellation generation during TCP connect,
+writes and response waits. Calling `cancelAll()` cancels existing operations
+without closing the client to subsequent queries. Fallback waits check the
+parent at most every 25 ms while polling. Keep clients alive until callers have
+returned. Shared clients and servers require a thread-safe allocator.
+
+UDP and TCP handlers can poll `ctx.cancelled()` during the callback to detect
+server shutdown. Use finite waits and return promptly when signalled. Never
+retain a request context or operation beyond its callback. Shutdown joins
+workers and cannot forcibly terminate a blocked application callback.
