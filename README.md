@@ -1,0 +1,103 @@
+# dns (Zig)
+
+Idiomatic Zig 0.15+ DNS client, server, and wire protocol library originally ported from [orlandos-nl/DNSClient](https://github.com/orlandos-nl/DNSClient). Zero external dependencies and no libc requirement on Windows, Linux, or macOS.
+
+## Modules & Layout
+
+Exports a single package module named `dns` (`src/root.zig`):
+
+- `src/protocol.zig` — `Header`, `Options` (`packed struct(u16)`), `Opcode`, `Rcode`, `RecordType`, `Class`, `Name` (`[]const u8`), `Question`, `Record` (tagged union `Data`), `Mx`, `Srv`, `Soa`, `Txt` (zero-copy RFC 1035 character strings), `Parsed(T)` (arena-backed decoding), zero-allocation wire name compression, `encodeInto` / `encodeAlloc` / `encode`, and `FrameDecoder` / `encodeFrame`.
+- `src/srv.zig` — RFC 2782 SRV ordering (`order`), dot-target handling (`applyDotTarget`), `AdditionalPlan`, and `Resolved`.
+- `src/net.zig` — Shared cross-platform UDP/TCP/multicast socket helpers (uses `ws2_32` directly on Windows), reverse-DNS formatters, and `ResolvConf` parser.
+- `src/client.zig` — Thread-safe `Client` with background response demultiplexing, `Config`, `QueryOptions`, `query`, `lookupA`, `lookupAaaa`, `lookupSrv`, `resolveSrv`, `srvConnect`, `lookupNs`, `lookupSoa`, `reverseIpv4`, `reverseIpv6`, and `cancelAll`.
+- `src/multicast.zig` — RFC 6762 `MulticastClient` (`224.0.0.251:5353` / `ff02::fb:5353`, interface pinning, multi-response `queryMulticast` with `id = 0` and `rd = false`).
+- `src/server.zig` — Threaded UDP/TCP `Server` with `Handler.init` (matching `std.Random.init`), per-request arenas, UDP `tc` truncation, and `server_failure` responses on handler errors.
+
+## Build & Test
+
+```sh
+zig build
+zig build test --summary all
+```
+
+All 30 tests run offline against local loopback servers with `std.testing.allocator` leak detection.
+
+## Usage
+
+### Client (UDP / TCP)
+
+```zig
+const std = @import("std");
+const dns = @import("dns");
+
+pub fn main() !void {
+    var gpa: std.heap.GeneralPurposeAllocator(.{}) = .{};
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    const client = try dns.Client.connectIp(allocator, "8.8.8.8", 53, .udp);
+    defer client.deinit();
+
+    const addrs = try client.lookupA("example.com", 443);
+    defer allocator.free(addrs);
+
+    var resp = try client.query("example.com", .txt, .{ .timeout_ms = 5_000 });
+    defer resp.deinit();
+
+    var srv = try client.resolveSrv("_xmpp-client._tcp.example.com");
+    defer srv.deinit();
+
+    var ptrs = try client.reverseIpv4("8.8.4.4");
+    defer ptrs.deinit();
+}
+```
+
+### System DNS (`/etc/resolv.conf` on POSIX)
+
+```zig
+const client = try dns.Client.connectSystem(allocator, .udp);
+defer client.deinit();
+```
+
+### Encoding & Decoding Messages
+
+```zig
+const msg = dns.Message{
+    .header = .{ .id = 0x1234, .options = .{ .rd = true } },
+    .questions = &.{.{ .name = "example.com", .type = .a }},
+};
+
+var wire: [512]u8 = undefined;
+const bytes = try msg.encodeInto(&wire); // zero heap allocations
+
+var parsed = try dns.Message.parse(allocator, bytes);
+defer parsed.deinit();
+```
+
+### Multicast DNS (mDNS)
+
+```zig
+const mc = try dns.MulticastClient.connect(allocator, .{});
+defer mc.deinit();
+
+var responses = try mc.queryMulticast("_http._tcp.local", .ptr, .{ .timeout_ms = 2_000 });
+defer responses.deinit();
+```
+
+### DNS Server
+
+```zig
+const MyHandler = struct {
+    fn handle(_: *MyHandler, _: std.mem.Allocator, query: dns.Message, _: dns.RequestContext) anyerror!dns.Message {
+        return dns.server.errorResponse(query, .name_error);
+    }
+};
+
+var handler = MyHandler{};
+var srv = dns.Server.init(allocator, .{
+    .host = "127.0.0.1",
+    .port = 0,
+}, dns.Handler.init(&handler, MyHandler.handle));
+defer srv.deinit();
+try srv.start();
+```

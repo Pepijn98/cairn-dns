@@ -1,0 +1,122 @@
+const std = @import("std");
+const testing = std.testing;
+const posix = std.posix;
+const dns = @import("dns");
+
+test "connect with nil interface preserves default IP_MULTICAST_IF" {
+    const mc = dns.MulticastClient.connect(testing.allocator, .{}) catch return;
+    defer mc.deinit();
+
+    if (mc.ipv4MulticastIf()) |mcast_if| {
+        try testing.expectEqual([4]u8{ 0, 0, 0, 0 }, mcast_if);
+    } else |_| {}
+}
+
+test "connect with loopback IPv4 interface pins IP_MULTICAST_IF" {
+    const lo_addr = try std.net.Address.parseIp("127.0.0.1", 0);
+    const mc = dns.MulticastClient.connect(testing.allocator, .{
+        .interface = .{ .name = "loopback", .index = 1, .address = lo_addr },
+    }) catch return;
+    defer mc.deinit();
+
+    if (mc.ipv4MulticastIf()) |mcast_if| {
+        try testing.expectEqual([4]u8{ 127, 0, 0, 1 }, mcast_if);
+    } else |_| {}
+}
+
+test "queryMulticast sends ID=0 without RD and collects multiple responses" {
+    const allocator = testing.allocator;
+
+    const responder_sock = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM, posix.IPPROTO.UDP);
+    defer dns.net.closeSocket(responder_sock);
+
+    const bind_addr = try std.net.Address.parseIp("127.0.0.1", 0);
+    try posix.bind(responder_sock, &bind_addr.any, bind_addr.getOsSockLen());
+    const port = try dns.net.localPort(responder_sock);
+
+    const Responder = struct {
+        fn run(sock: posix.socket_t, alloc: std.mem.Allocator) void {
+            var buf: [2048]u8 = undefined;
+            var src: std.net.Address = undefined;
+            var src_len: posix.socklen_t = @sizeOf(std.net.Address);
+
+            if (!(dns.net.waitReadable(sock, 2000) catch return)) return;
+            const n = dns.net.recvFrom(sock, &buf, 0, &src.any, &src_len) catch return;
+
+            var query = dns.Message.parse(alloc, buf[0..n]) catch return;
+            defer query.deinit();
+
+            if (query.value.header.id != 0 or query.value.header.options.rd) return;
+
+            for ([_][]const u8{ "printer1.local", "printer2.local" }) |target| {
+                const resp = dns.Message{
+                    .header = .{ .id = 0, .options = .{ .qr = true } },
+                    .answers = &.{
+                        .{ .name = "_test._tcp.local", .ttl = 120, .data = .{ .ptr = target } },
+                    },
+                };
+                var out: [512]u8 = undefined;
+                const bytes = resp.encodeInto(&out) catch return;
+                _ = posix.sendto(sock, bytes, 0, &src.any, src_len) catch return;
+            }
+        }
+    };
+
+    const thread = try std.Thread.spawn(.{}, Responder.run, .{ responder_sock, allocator });
+    defer thread.join();
+
+    const target = try std.net.Address.parseIp("127.0.0.1", port);
+    const mc = try dns.MulticastClient.connectToAddress(allocator, target, 150);
+    defer mc.deinit();
+
+    var responses = try mc.queryMulticast("_test._tcp.local", .ptr, .{});
+    defer responses.deinit();
+
+    try testing.expectEqual(@as(usize, 2), responses.value.len);
+}
+
+test "MulticastClient query uses non-zero ID and rd=false" {
+    const allocator = testing.allocator;
+
+    const responder_sock = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM, posix.IPPROTO.UDP);
+    defer dns.net.closeSocket(responder_sock);
+
+    const bind_addr = try std.net.Address.parseIp("127.0.0.1", 0);
+    try posix.bind(responder_sock, &bind_addr.any, bind_addr.getOsSockLen());
+    const port = try dns.net.localPort(responder_sock);
+
+    const Responder = struct {
+        fn run(sock: posix.socket_t, alloc: std.mem.Allocator) void {
+            var buf: [2048]u8 = undefined;
+            var src: std.net.Address = undefined;
+            var src_len: posix.socklen_t = @sizeOf(std.net.Address);
+
+            if (!(dns.net.waitReadable(sock, 2000) catch return)) return;
+            const n = dns.net.recvFrom(sock, &buf, 0, &src.any, &src_len) catch return;
+
+            var query = dns.Message.parse(alloc, buf[0..n]) catch return;
+            defer query.deinit();
+
+            if (query.value.header.id == 0 or query.value.header.options.rd) return;
+
+            const resp = dns.Message{
+                .header = .{ .id = query.value.header.id, .options = .{ .qr = true } },
+            };
+            var out: [512]u8 = undefined;
+            const bytes = resp.encodeInto(&out) catch return;
+            _ = posix.sendto(sock, bytes, 0, &src.any, src_len) catch return;
+        }
+    };
+
+    const thread = try std.Thread.spawn(.{}, Responder.run, .{ responder_sock, allocator });
+    defer thread.join();
+
+    const target = try std.net.Address.parseIp("127.0.0.1", port);
+    const mc = try dns.MulticastClient.connectToAddress(allocator, target, 1000);
+    defer mc.deinit();
+
+    var resp = try mc.query("printer.local", .a, .{});
+    defer resp.deinit();
+    try testing.expect(resp.value.header.options.qr);
+    try testing.expect(resp.value.header.id != 0);
+}

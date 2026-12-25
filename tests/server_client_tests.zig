@@ -1,0 +1,331 @@
+const std = @import("std");
+const testing = std.testing;
+const dns = @import("dns");
+
+const MockServer = struct {
+    const Mode = enum { normal, fail, large, silent };
+    mode: Mode = .normal,
+
+    fn handle(self: *MockServer, arena: std.mem.Allocator, query: dns.Message, _: dns.RequestContext) anyerror!dns.Message {
+        switch (self.mode) {
+            .fail => return error.DelegateBoom,
+            .silent => {
+                std.Thread.sleep(200 * std.time.ns_per_ms);
+                return error.Timeout;
+            },
+            .large => {
+                const answers = try arena.alloc(dns.Record, 40);
+                for (answers, 0..) |*rec, i| {
+                    rec.* = .{
+                        .name = "big.example",
+                        .ttl = 60,
+                        .data = .{ .a = .{ 10, 0, 0, @intCast(i) } },
+                    };
+                }
+                return ok(arena, query, answers);
+            },
+            .normal => {},
+        }
+
+        if (query.questions.len == 0) return dns.server.errorResponse(query, .format_error);
+        const q = query.questions[0];
+
+        if (q.type == .a and dns.protocol.namesEqual(q.name, "test.local")) {
+            return ok(arena, query, &.{.{ .name = q.name, .ttl = 300, .data = .{ .a = .{ 127, 0, 0, 1 } } }});
+        }
+        if (q.type == .aaaa and dns.protocol.namesEqual(q.name, "tcp.test")) {
+            return ok(arena, query, &.{.{ .name = q.name, .ttl = 300, .data = .{ .aaaa = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } } }});
+        }
+        if (q.type == .a and dns.protocol.namesEqual(q.name, "multi.example")) {
+            return ok(arena, query, &.{
+                .{ .name = q.name, .ttl = 300, .data = .{ .a = .{ 192, 168, 0, 1 } } },
+                .{ .name = q.name, .ttl = 300, .data = .{ .a = .{ 192, 168, 0, 2 } } },
+            });
+        }
+        if (q.type == .a and dns.protocol.namesEqual(q.name, "both.test")) {
+            return ok(arena, query, &.{.{ .name = q.name, .ttl = 300, .data = .{ .a = .{ 10, 0, 0, 1 } } }});
+        }
+        if (q.type == .a and dns.protocol.namesEqual(q.name, "raw.test")) {
+            return ok(arena, query, &.{.{ .name = q.name, .ttl = 300, .data = .{ .a = .{ 8, 8, 8, 8 } } }});
+        }
+        if (q.type == .txt and dns.protocol.namesEqual(q.name, "example.com")) {
+            const txt = try dns.Txt.encodeAlloc(arena, &.{"v=spf1"});
+            return ok(arena, query, &.{.{ .name = q.name, .ttl = 60, .data = .{ .txt = txt } }});
+        }
+        if (q.type == .mx and dns.protocol.namesEqual(q.name, "example.com")) {
+            return ok(arena, query, &.{.{ .name = q.name, .ttl = 60, .data = .{ .mx = .{ .preference = 10, .exchange = "mail.example.com" } } }});
+        }
+        if (q.type == .cname and dns.protocol.namesEqual(q.name, "www.example.com")) {
+            return ok(arena, query, &.{.{ .name = q.name, .ttl = 60, .data = .{ .cname = "example.com" } }});
+        }
+        if (q.type == .ns and dns.protocol.namesEqual(q.name, "example.com")) {
+            return ok(arena, query, &.{
+                .{ .name = q.name, .ttl = 3600, .data = .{ .ns = "elliott.ns.cloudflare.com" } },
+                .{ .name = q.name, .ttl = 3600, .data = .{ .ns = "hera.ns.cloudflare.com" } },
+            });
+        }
+        if (q.type == .soa and dns.protocol.namesEqual(q.name, "example.com")) {
+            return ok(arena, query, &.{.{ .name = q.name, .ttl = 3600, .data = .{ .soa = .{
+                .mname = "elliott.ns.cloudflare.com",
+                .rname = "dns.cloudflare.com",
+                .serial = 12345,
+                .refresh = 10000,
+                .retry = 2400,
+                .expire = 604800,
+                .minimum = 1800,
+            } } }});
+        }
+        if (q.type == .srv and dns.protocol.namesEqual(q.name, "_caldavs._tcp.example.com")) {
+            return ok(arena, query, &.{.{ .name = q.name, .ttl = 300, .data = .{ .srv = .{ .priority = 0, .weight = 0, .port = 8443, .target = "cal.example.com" } } }});
+        }
+        if (q.type == .ptr and dns.protocol.namesEqual(q.name, "4.4.8.8.in-addr.arpa")) {
+            return ok(arena, query, &.{.{ .name = q.name, .ttl = 300, .data = .{ .ptr = "dns.google" } }});
+        }
+        if (q.type == .ptr and dns.protocol.namesEqual(q.name, "222.222.67.208.in-addr.arpa")) {
+            return ok(arena, query, &.{
+                .{ .name = q.name, .ttl = 300, .data = .{ .ptr = "dns.opendns.com" } },
+                .{ .name = q.name, .ttl = 300, .data = .{ .ptr = "dns.sse.cisco.com" } },
+                .{ .name = q.name, .ttl = 300, .data = .{ .ptr = "resolver1.opendns.com" } },
+                .{ .name = q.name, .ttl = 300, .data = .{ .ptr = "dns.umbrella.com" } },
+            });
+        }
+        if (q.type == .ptr and dns.protocol.namesEqual(q.name, "0.3.0.0.2.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.7.2.c.0.3.0.5.0.1.0.0.2.ip6.arpa")) {
+            return ok(arena, query, &.{.{ .name = q.name, .ttl = 300, .data = .{ .ptr = "j.root-servers.net" } }});
+        }
+
+        return dns.server.errorResponse(query, .name_error);
+    }
+
+    fn ok(arena: std.mem.Allocator, query: dns.Message, answers: []const dns.Record) !dns.Message {
+        return .{
+            .header = .{ .id = query.header.id, .options = .{ .qr = true } },
+            .questions = query.questions,
+            .answers = try arena.dupe(dns.Record, answers),
+        };
+    }
+};
+
+test "Server start and stop" {
+    var mock = MockServer{};
+    var srv = dns.Server.init(testing.allocator, .{ .host = "127.0.0.1", .port = 0, .tcp = false }, dns.Handler.init(&mock, MockServer.handle));
+    defer srv.deinit();
+    try srv.start();
+    try testing.expect(srv.udp_port != null);
+    srv.stop();
+}
+
+test "Simple NXDOMAIN query over UDP" {
+    const allocator = testing.allocator;
+    var mock = MockServer{};
+    var srv = dns.Server.init(allocator, .{ .host = "127.0.0.1", .port = 0, .tcp = false }, dns.Handler.init(&mock, MockServer.handle));
+    defer srv.deinit();
+    try srv.start();
+
+    const c = try dns.Client.connectIp(allocator, "127.0.0.1", srv.udp_port.?, .udp);
+    defer c.deinit();
+
+    var resp = try c.query("test.example", .a, .{});
+    defer resp.deinit();
+    try testing.expectEqual(dns.Rcode.name_error, resp.value.header.options.rcode);
+}
+
+test "UDP A lookup, multiple records, raw query, and NXDOMAIN" {
+    const allocator = testing.allocator;
+    var mock = MockServer{};
+    var srv = dns.Server.init(allocator, .{ .host = "127.0.0.1", .port = 0, .tcp = false }, dns.Handler.init(&mock, MockServer.handle));
+    defer srv.deinit();
+    try srv.start();
+
+    const c = try dns.Client.connectIp(allocator, "127.0.0.1", srv.udp_port.?, .udp);
+    defer c.deinit();
+
+    const single = try c.lookupA("test.local", 80);
+    defer allocator.free(single);
+    try testing.expectEqual(@as(usize, 1), single.len);
+    try testing.expectEqual(@as(u16, 80), single[0].getPort());
+
+    const multi = try c.lookupA("multi.example", 80);
+    defer allocator.free(multi);
+    try testing.expectEqual(@as(usize, 2), multi.len);
+
+    var raw = try c.query("raw.test", .a, .{});
+    defer raw.deinit();
+    try testing.expect(raw.value.header.options.qr);
+    try testing.expectEqual([4]u8{ 8, 8, 8, 8 }, raw.value.answers[0].data.a);
+
+    var nx = try c.query("nonexistent.local", .a, .{});
+    defer nx.deinit();
+    try testing.expectEqual(dns.Rcode.name_error, nx.value.header.options.rcode);
+}
+
+test "TCP AAAA lookup" {
+    const allocator = testing.allocator;
+    var mock = MockServer{};
+    var srv = dns.Server.init(allocator, .{ .host = "127.0.0.1", .port = 0, .udp = false, .tcp = true }, dns.Handler.init(&mock, MockServer.handle));
+    defer srv.deinit();
+    try srv.start();
+
+    const c = try dns.Client.connectIp(allocator, "127.0.0.1", srv.tcp_port.?, .tcp);
+    defer c.deinit();
+
+    const results = try c.lookupAaaa("tcp.test", 443);
+    defer allocator.free(results);
+    try testing.expectEqual(@as(usize, 1), results.len);
+    try testing.expectEqual(@as(u16, 443), results[0].getPort());
+}
+
+test "Both UDP and TCP enabled across all record types" {
+    const allocator = testing.allocator;
+    var mock = MockServer{};
+    var srv = dns.Server.init(allocator, .{ .host = "127.0.0.1", .port = 0 }, dns.Handler.init(&mock, MockServer.handle));
+    defer srv.deinit();
+    try srv.start();
+
+    const udp_client = try dns.Client.connectIp(allocator, "127.0.0.1", srv.udp_port.?, .udp);
+    defer udp_client.deinit();
+    const tcp_client = try dns.Client.connectIp(allocator, "127.0.0.1", srv.tcp_port.?, .tcp);
+    defer tcp_client.deinit();
+
+    for ([_]*dns.Client{ udp_client, tcp_client }) |c| {
+        const a_res = try c.lookupA("both.test", 80);
+        defer allocator.free(a_res);
+        try testing.expectEqual(@as(usize, 1), a_res.len);
+
+        var txt = try c.query("example.com", .txt, .{});
+        defer txt.deinit();
+        try testing.expectEqualStrings("spf1", txt.value.answers[0].data.txt.get("v").?);
+
+        var mx = try c.query("example.com", .mx, .{});
+        defer mx.deinit();
+        try testing.expectEqual(@as(u16, 10), mx.value.answers[0].data.mx.preference);
+
+        var cname = try c.query("www.example.com", .cname, .{});
+        defer cname.deinit();
+        try testing.expectEqualStrings("example.com", cname.value.answers[0].data.cname);
+
+        var srvs = try c.lookupSrv("_caldavs._tcp.example.com");
+        defer srvs.deinit();
+        try testing.expectEqual(@as(usize, 1), srvs.value.len);
+        try testing.expectEqual(@as(u16, 8443), srvs.value[0].port);
+
+        var ns = try c.lookupNs("example.com");
+        defer ns.deinit();
+        try testing.expectEqual(@as(usize, 2), ns.value.len);
+
+        var soa = try c.lookupSoa("example.com");
+        defer soa.deinit();
+        try testing.expectEqual(@as(usize, 1), soa.value.len);
+        try testing.expectEqualStrings("elliott.ns.cloudflare.com", soa.value[0].mname);
+    }
+}
+
+test "IPv4 and IPv6 reverse lookups and invalid IP error" {
+    const allocator = testing.allocator;
+    var mock = MockServer{};
+    var srv = dns.Server.init(allocator, .{ .host = "127.0.0.1", .port = 0, .tcp = false }, dns.Handler.init(&mock, MockServer.handle));
+    defer srv.deinit();
+    try srv.start();
+
+    const c = try dns.Client.connectIp(allocator, "127.0.0.1", srv.udp_port.?, .udp);
+    defer c.deinit();
+
+    var ptr1 = try c.reverseIpv4("8.8.4.4");
+    defer ptr1.deinit();
+    try testing.expectEqual(@as(usize, 1), ptr1.value.len);
+    try testing.expectEqualStrings("dns.google", ptr1.value[0]);
+
+    var ptr_multi = try c.reverseIpv4("208.67.222.222");
+    defer ptr_multi.deinit();
+    try testing.expectEqual(@as(usize, 4), ptr_multi.value.len);
+
+    var ptr6 = try c.reverseIpv6("2001:503:c27::2:30");
+    defer ptr6.deinit();
+    try testing.expectEqual(@as(usize, 1), ptr6.value.len);
+    try testing.expectEqualStrings("j.root-servers.net", ptr6.value[0]);
+
+    try testing.expectError(error.InvalidIpAddress, c.reverseIpv6(":::0"));
+}
+
+test "UDP truncation sets TC flag and handler error returns SERVFAIL" {
+    const allocator = testing.allocator;
+    var mock = MockServer{ .mode = .large };
+    var srv = dns.Server.init(allocator, .{ .host = "127.0.0.1", .port = 0, .max_udp_size = 512 }, dns.Handler.init(&mock, MockServer.handle));
+    defer srv.deinit();
+    try srv.start();
+
+    const udp_client = try dns.Client.connectIp(allocator, "127.0.0.1", srv.udp_port.?, .udp);
+    defer udp_client.deinit();
+    const tcp_client = try dns.Client.connectIp(allocator, "127.0.0.1", srv.tcp_port.?, .tcp);
+    defer tcp_client.deinit();
+
+    var trunc = try udp_client.query("big.example", .a, .{});
+    defer trunc.deinit();
+    try testing.expect(trunc.value.header.options.tc);
+    try testing.expectEqual(@as(usize, 0), trunc.value.answers.len);
+
+    var full = try tcp_client.query("big.example", .a, .{});
+    defer full.deinit();
+    try testing.expect(!full.value.header.options.tc);
+    try testing.expectEqual(@as(usize, 40), full.value.answers.len);
+
+    mock.mode = .fail;
+    var udp_err = try udp_client.query("fail.example", .a, .{});
+    defer udp_err.deinit();
+    try testing.expectEqual(dns.Rcode.server_failure, udp_err.value.header.options.rcode);
+
+    var tcp_err = try tcp_client.query("fail.example", .a, .{});
+    defer tcp_err.deinit();
+    try testing.expectEqual(dns.Rcode.server_failure, tcp_err.value.header.options.rcode);
+}
+
+test "Concurrent multi-threaded TCP queries" {
+    const allocator = testing.allocator;
+    var mock = MockServer{};
+    var srv = dns.Server.init(allocator, .{ .host = "127.0.0.1", .port = 0, .udp = false, .tcp = true }, dns.Handler.init(&mock, MockServer.handle));
+    defer srv.deinit();
+    try srv.start();
+
+    const c = try dns.Client.connectIp(allocator, "127.0.0.1", srv.tcp_port.?, .tcp);
+    defer c.deinit();
+
+    const Worker = struct {
+        fn run(client: *dns.Client, ok: *std.atomic.Value(usize)) void {
+            for (0..4) |_| {
+                const res = client.lookupAaaa("tcp.test", 0) catch return;
+                defer client.allocator.free(res);
+                if (res.len == 1) _ = ok.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+
+    var ok: std.atomic.Value(usize) = .init(0);
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Worker.run, .{ c, &ok });
+    for (&threads) |*t| t.join();
+
+    try testing.expectEqual(@as(usize, 16), ok.load(.monotonic));
+}
+
+test "Query timeout and cancelAll" {
+    const allocator = testing.allocator;
+    var mock = MockServer{ .mode = .silent };
+    var srv = dns.Server.init(allocator, .{ .host = "127.0.0.1", .port = 0, .tcp = false }, dns.Handler.init(&mock, MockServer.handle));
+    defer srv.deinit();
+    try srv.start();
+
+    const c = try dns.Client.connectIp(allocator, "127.0.0.1", srv.udp_port.?, .udp);
+    defer c.deinit();
+
+    try testing.expectError(error.Timeout, c.query("slow.example", .a, .{ .timeout_ms = 40 }));
+
+    const Canceller = struct {
+        fn run(client: *dns.Client) void {
+            std.Thread.sleep(30 * std.time.ns_per_ms);
+            client.cancelAll();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Canceller.run, .{c});
+    defer t.join();
+
+    try testing.expectError(error.Cancelled, c.query("cancel.example", .a, .{ .timeout_ms = 5_000 }));
+}
