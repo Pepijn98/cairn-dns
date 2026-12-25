@@ -192,3 +192,57 @@ test "Reverse DNS name formatters" {
         dns.net.formatReverseIpv6(&v6_buf, ip6.sa.addr),
     );
 }
+
+test "maximum length frames round-trip" {
+    const payload = try testing.allocator.alloc(u8, 65535);
+    defer testing.allocator.free(payload);
+    @memset(payload, 42);
+    const frame = try dns.protocol.encodeFrame(testing.allocator, payload);
+    defer testing.allocator.free(frame);
+    var d = dns.FrameDecoder.init(testing.allocator);
+    defer d.deinit();
+    try d.push(frame);
+    const result = (try d.next(testing.allocator)).?;
+    defer testing.allocator.free(result);
+    try testing.expectEqualSlices(u8, payload, result);
+}
+test "impossible section counts are rejected before allocation" {
+    var bytes = [_]u8{0} ** 12;
+    for ([_]usize{ 4, 6, 8, 10 }) |i| {
+        bytes[i + 1] = 1;
+        try testing.expectError(error.TruncatedData, dns.Message.parseArena(testing.failing_allocator, &bytes));
+        bytes[i + 1] = 0;
+    }
+}
+test "escaped labels preserve boundaries and expanded length" {
+    var buf: [512]u8 = undefined;
+    const name = "a\\.b.c\\\\d.end\\.";
+    const msg = dns.Message{ .questions = &.{ .{ .name = name, .type = .a }, .{ .name = name, .type = .aaaa } } };
+    const bytes = try msg.encodeInto(&buf);
+    try testing.expectEqual(@as(u8, 3), bytes[12]);
+    var parsed = try dns.Message.parse(testing.allocator, bytes);
+    defer parsed.deinit();
+    try testing.expectEqualStrings(name, parsed.value.questions[1].name);
+    try testing.expect(!dns.protocol.namesEqual(name, "a\\.b.c\\\\d.end"));
+    const prefix = ("a" ** 63 ++ ".") ** 3;
+    const valid = dns.Message{ .questions = &.{.{ .name = prefix ++ "b" ** 61, .type = .a }} };
+    const encoded = try valid.encodeInto(&buf);
+    var good = try dns.Message.parse(testing.allocator, encoded);
+    defer good.deinit();
+    const bad = dns.Message{ .questions = &.{.{ .name = prefix ++ "b" ** 62, .type = .a }} };
+    try testing.expectError(error.InvalidLabel, bad.encodeInto(&buf));
+    var over = ([_]u8{63} ++ ([_]u8{97} ** 63)) ** 4 ++ [_]u8{0};
+    var reader = dns.protocol.Reader.init(&over);
+    try testing.expectError(error.InvalidLabel, reader.readName(testing.failing_allocator));
+}
+test "SRV targets remain uncompressed even with shared suffix" {
+    var buf: [512]u8 = undefined;
+    const msg = dns.Message{ .answers = &.{.{ .name = "_svc._tcp.example", .ttl = 1, .data = .{ .srv = .{ .priority = 0, .weight = 1, .port = 80, .target = "host.example" } } }} };
+    try testing.expect(std.mem.endsWith(u8, try msg.encodeInto(&buf), "\x04host\x07example\x00"));
+}
+
+test "name allocation respects remaining decode budget" {
+    var r = dns.protocol.Reader.init("\x03abc\x00");
+    r.allocation_budget = 2;
+    try testing.expectError(error.MessageTooLarge, r.readName(testing.failing_allocator));
+}

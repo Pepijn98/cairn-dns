@@ -147,26 +147,33 @@ pub const LabelIterator = struct {
         return .{ .rest = name };
     }
 
+    /// Returned labels retain presentation escapes.
     pub fn next(self: *LabelIterator) ?[]const u8 {
-        while (self.rest.len > 0) {
-            if (std.mem.indexOfScalar(u8, self.rest, '.')) |dot| {
-                const label = self.rest[0..dot];
-                self.rest = self.rest[dot + 1 ..];
-                if (label.len > 0) return label;
-            } else {
-                const label = self.rest;
-                self.rest = &.{};
-                return label;
+        if (self.rest.len == 0) return null;
+        var i: usize = 0;
+        while (i < self.rest.len) : (i += 1) {
+            if (self.rest[i] == '\\' and i + 1 < self.rest.len) {
+                i += 1;
+                continue;
             }
+            if (self.rest[i] == '.') break;
         }
-        return null;
+        const label = self.rest[0..i];
+        self.rest = self.rest[@min(i + 1, self.rest.len)..];
+        return label;
     }
 };
 
-/// Case-insensitive comparison of two DNS names (ignoring optional trailing dots).
+fn withoutRoot(name: Name) Name {
+    if (name.len == 0 or name[name.len - 1] != '.') return name;
+    var i = name.len - 1;
+    while (i > 0 and name[i - 1] == '\\') i -= 1;
+    return if ((name.len - 1 - i) % 2 == 0) name[0 .. name.len - 1] else name;
+}
+
 pub fn namesEqual(a: Name, b: Name) bool {
-    const trimmed_a = std.mem.trimRight(u8, a, ".");
-    const trimmed_b = std.mem.trimRight(u8, b, ".");
+    const trimmed_a = withoutRoot(a);
+    const trimmed_b = withoutRoot(b);
     return std.ascii.eqlIgnoreCase(trimmed_a, trimmed_b);
 }
 
@@ -177,7 +184,7 @@ pub fn isRootName(name: Name) bool {
 
 /// Copies `name` in lowercase (without trailing dots) into `allocator`.
 pub fn lowerName(allocator: Allocator, name: Name) Allocator.Error![]u8 {
-    const trimmed = std.mem.trimRight(u8, name, ".");
+    const trimmed = withoutRoot(name);
     const out = try allocator.alloc(u8, trimmed.len);
     for (trimmed, 0..) |c, i| {
         out[i] = std.ascii.toLower(c);
@@ -390,9 +397,14 @@ pub const Message = struct {
 
     /// Decodes a wire-format DNS message using a caller-owned arena or allocator.
     pub fn parseArena(arena: Allocator, bytes: []const u8) ProtocolError!Message {
+        if (bytes.len > std.math.maxInt(u16)) return error.MessageTooLarge;
         var reader = Reader.init(bytes);
         const header = try reader.readHeader();
 
+        // Even a root question needs five bytes and a root RR needs eleven.
+        const records = @as(usize, header.answer_count) + header.authority_count + header.additional_count;
+        if (@as(usize, header.question_count) * 5 + records * 11 > reader.remaining()) return error.TruncatedData;
+        try reader.charge(@as(usize, header.question_count) * @sizeOf(Question));
         const questions = try arena.alloc(Question, header.question_count);
         for (questions) |*q| {
             q.* = try reader.readQuestion(arena);
@@ -442,6 +454,14 @@ pub const Reader = struct {
     data: []const u8,
     pos: usize = 0,
 
+    /// Logical allocation budget per decoded message, excluding allocator overhead.
+    allocation_budget: usize = 4 * 1024 * 1024,
+
+    fn charge(self: *Reader, n: usize) ProtocolError!void {
+        if (n > self.allocation_budget) return error.MessageTooLarge;
+        self.allocation_budget -= n;
+    }
+
     pub fn init(data: []const u8) Reader {
         return .{ .data = data };
     }
@@ -479,7 +499,8 @@ pub const Reader = struct {
     /// Reads and decompresses a DNS domain name into a single slice allocated from `arena`.
     /// Uses a stack scratch buffer to perform at most one allocation per name.
     pub fn readName(self: *Reader, arena: Allocator) ProtocolError!Name {
-        var scratch: [max_name_len]u8 = undefined;
+        var wire_len: usize = 1;
+        var scratch: [2 * max_name_len]u8 = undefined;
         var out_len: usize = 0;
 
         var cur = self.pos;
@@ -515,21 +536,27 @@ pub const Reader = struct {
                 const len: usize = len_byte;
                 if (cur + len > self.data.len) return error.TruncatedData;
 
-                const need = if (out_len > 0) 1 + len else len;
-                if (out_len + need > scratch.len) return error.InvalidLabel;
-
+                wire_len += 1 + len;
+                if (wire_len > max_name_len) return error.InvalidLabel;
                 if (out_len > 0) {
                     scratch[out_len] = '.';
                     out_len += 1;
                 }
-                @memcpy(scratch[out_len .. out_len + len], self.data[cur .. cur + len]);
-                out_len += len;
+                for (self.data[cur .. cur + len]) |c| {
+                    if (c == '.' or c == '\\') {
+                        scratch[out_len] = '\\';
+                        out_len += 1;
+                    }
+                    scratch[out_len] = c;
+                    out_len += 1;
+                }
                 cur += len;
             }
         }
 
         self.pos = if (jumped) saved_pos else cur;
         if (out_len == 0) return ".";
+        try self.charge(out_len);
         return try arena.dupe(u8, scratch[0..out_len]);
     }
 
@@ -541,6 +568,8 @@ pub const Reader = struct {
     }
 
     pub fn readRecords(self: *Reader, arena: Allocator, count: u16) ProtocolError![]Record {
+        if (count > self.remaining() / 11) return error.TruncatedData;
+        try self.charge(@as(usize, count) * @sizeOf(Record));
         const records = try arena.alloc(Record, count);
         for (records) |*rec| {
             rec.* = try self.readRecord(arena);
@@ -559,6 +588,7 @@ pub const Reader = struct {
         const rdata_end = rdata_start + rdlength;
         if (rdata_end > self.data.len) return error.TruncatedData;
         defer self.pos = rdata_end;
+        try self.charge(rdlength);
 
         const data: Record.Data = switch (rec_type) {
             .a => blk: {
@@ -664,13 +694,13 @@ const NameTable = struct {
 
 fn wireNameMatches(packet: []const u8, start_offset: usize, domain: Name) bool {
     var pos = start_offset;
-    var it = LabelIterator.init(domain);
+    var suffix = domain;
     var jumps: usize = 0;
 
     while (true) {
         if (pos >= packet.len) return false;
         const len_byte = packet[pos];
-        if (len_byte == 0) return it.next() == null;
+        if (len_byte == 0) return suffix.len == 1 and suffix[0] == 0;
         if ((len_byte & 0xC0) == 0xC0) {
             if (pos + 1 >= packet.len) return false;
             jumps += 1;
@@ -681,7 +711,9 @@ fn wireNameMatches(packet: []const u8, start_offset: usize, domain: Name) bool {
         if (len_byte >= 64) return false;
         const len: usize = len_byte;
         if (pos + 1 + len > packet.len) return false;
-        const expected = it.next() orelse return false;
+        if (suffix[0] != len) return false;
+        const expected = suffix[1 .. 1 + len];
+        suffix = suffix[1 + len ..];
         if (!std.ascii.eqlIgnoreCase(packet[pos + 1 .. pos + 1 + len], expected)) return false;
         pos += 1 + len;
     }
@@ -742,32 +774,43 @@ const PacketWriter = struct {
     }
 
     fn writeName(self: *PacketWriter, name: Name) ProtocolError!void {
-        var rest = std.mem.trimRight(u8, name, ".");
-        if (rest.len == 0) {
-            try self.appendByte(0);
-            return;
-        }
+        return self.writeNameMode(name, true);
+    }
 
-        while (rest.len > 0) {
-            if (self.names.find(self.buffer.items, rest)) |offset| {
-                try self.writeInt(u16, offset | 0xC000);
-                return;
+    fn writeNameMode(self: *PacketWriter, name: Name, compress: bool) ProtocolError!void {
+        // Validate the expanded form before compression can hide an oversized suffix.
+        var wire: [max_name_len]u8 = undefined;
+        var used: usize = 0;
+        var it = LabelIterator.init(name);
+        if (!isRootName(name)) while (it.next()) |label| {
+            if (label.len == 0 or used >= wire.len - 1) return error.InvalidLabel;
+            const start = used;
+            used += 1;
+            var i: usize = 0;
+            while (i < label.len) : (i += 1) {
+                if (label[i] == '\\') {
+                    i += 1;
+                    if (i == label.len or (label[i] != '.' and label[i] != '\\')) return error.InvalidLabel;
+                }
+                if (used >= wire.len - 1 or used - start > max_label_len) return error.InvalidLabel;
+                wire[used] = label[i];
+                used += 1;
             }
-
-            const dot = std.mem.indexOfScalar(u8, rest, '.');
-            const label = if (dot) |idx| rest[0..idx] else rest;
-            if (label.len == 0) {
-                rest = if (dot) |idx| rest[idx + 1 ..] else &.{};
-                continue;
+            wire[start] = @intCast(used - start - 1);
+        };
+        wire[used] = 0;
+        var pos: usize = 0;
+        while (pos < used) {
+            if (compress) {
+                if (self.names.find(self.buffer.items, wire[pos .. used + 1])) |offset| {
+                    return self.writeInt(u16, offset | 0xC000);
+                }
             }
-            if (label.len > max_label_len) return error.InvalidLabel;
-
             self.names.record(self.buffer.items.len);
-            try self.appendByte(@intCast(label.len));
-            try self.appendSlice(label);
-            rest = if (dot) |idx| rest[idx + 1 ..] else &.{};
+            const end = pos + 1 + wire[pos];
+            try self.appendSlice(wire[pos..end]);
+            pos = end;
         }
-
         try self.appendByte(0);
     }
 
@@ -794,7 +837,7 @@ const PacketWriter = struct {
                 try self.writeInt(u16, s.priority);
                 try self.writeInt(u16, s.weight);
                 try self.writeInt(u16, s.port);
-                try self.writeName(s.target);
+                try self.writeNameMode(s.target, false); // RFC 2782
             },
             .soa => |soa| {
                 try self.writeName(soa.mname);
@@ -858,7 +901,7 @@ pub const FrameDecoder = struct {
     pub fn next(self: *FrameDecoder, out_allocator: Allocator) Allocator.Error!?[]u8 {
         const avail = self.buf.items[self.read_pos..];
         if (avail.len < 2) return null;
-        const frame_len = std.mem.readInt(u16, avail[0..2], .big);
+        const frame_len: usize = std.mem.readInt(u16, avail[0..2], .big);
         if (avail.len < 2 + @as(usize, frame_len)) return null;
 
         const payload = try out_allocator.dupe(u8, avail[2 .. 2 + frame_len]);
