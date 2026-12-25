@@ -163,3 +163,13 @@ across the client. Accounting includes retained packet bytes, estimated decoded
 storage and result entries. Allocator overhead and results already returned to
 the caller are separate. Identical packets are collapsed. Exceeding a limit
 returns error.CollectionLimit and discards the partial collection.
+
+### Server exposure and UDP limits
+
+The default listen address is now 127.0.0.1. Select the intended interface
+explicitly for remote clients. The UDP loop admits up to 1000 datagrams per
+one-second window across all senders before decoding. Set
+`max_udp_requests_per_second` to change this value. Zero drops all UDP requests.
+All UDP replies use `max_udp_size` (default 512, capped at 65507). The server
+drops a reply if a truncated header and the echoed questions cannot fit.
+Keep UDP handlers short and apply deployment-specific traffic controls upstream.

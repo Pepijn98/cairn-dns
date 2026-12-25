@@ -51,11 +51,13 @@ pub const Handler = struct {
 };
 
 pub const Config = struct {
-    host: []const u8 = "0.0.0.0",
+    host: []const u8 = "127.0.0.1",
     port: u16 = 53,
     udp: bool = true,
     tcp: bool = true,
     max_udp_size: usize = 512,
+    /// Global fixed window, counted before decoding. Zero drops all packets.
+    max_udp_requests_per_second: usize = 1000,
     max_tcp_connections: usize = 128,
     tcp_idle_timeout_ms: u64 = 10_000,
     tcp_write_timeout_ms: u64 = 5_000,
@@ -199,6 +201,8 @@ pub const Server = struct {
 
     fn udpLoop(self: *Server, sock: posix.socket_t) void {
         var buf: [65536]u8 = undefined;
+        var window = net.Deadline.init(1000);
+        var used: usize = 0;
         while (self.running.load(.acquire)) {
             const readable = net.waitReadable(sock, poll_interval_ms) catch {
                 if (!self.running.load(.acquire)) break;
@@ -216,6 +220,12 @@ pub const Server = struct {
                 },
             };
 
+            if (window.remaining() == 0) {
+                window = net.Deadline.init(1000);
+                used = 0;
+            }
+            if (used >= self.config.max_udp_requests_per_second) continue;
+            used += 1;
             self.handleUdpPacket(sock, buf[0..n], src_addr);
         }
     }
@@ -235,23 +245,19 @@ pub const Server = struct {
         if (!query.header.options.isQuestion()) return;
 
         const ctx = RequestContext{ .remote_address = remote, .transport = .udp };
-        const response = self.handler.handle(aa, query, ctx) catch {
-            const err_bytes = errorResponse(query, .server_failure).encodeAlloc(aa) catch return;
-            _ = posix.sendto(sock, err_bytes, 0, &remote.any, remote.getOsSockLen()) catch {};
-            return;
+        const response = self.handler.handle(aa, query, ctx) catch errorResponse(query, .server_failure);
+        // Never serialize more than the configured payload budget. Drop the
+        // reply if even the header and echoed questions cannot fit.
+        var storage: [65507]u8 = undefined;
+        const out = storage[0..@min(storage.len, self.config.max_udp_size)];
+        const final_bytes = response.encodeInto(out) catch |err| switch (err) {
+            error.MessageTooLarge => blk: {
+                var truncated = protocol.Message{ .header = response.header, .questions = query.questions };
+                truncated.header.options.tc = true;
+                break :blk truncated.encodeInto(out) catch return;
+            },
+            else => return,
         };
-
-        const resp_bytes = response.encodeAlloc(aa) catch return;
-        const final_bytes = if (resp_bytes.len > self.config.max_udp_size) blk: {
-            var flags = response.header.options;
-            flags.tc = true;
-            const truncated = protocol.Message{
-                .header = .{ .id = response.header.id, .options = flags },
-                .questions = response.questions,
-            };
-            break :blk truncated.encodeAlloc(aa) catch return;
-        } else resp_bytes;
-
         _ = posix.sendto(sock, final_bytes, 0, &remote.any, remote.getOsSockLen()) catch {};
     }
 

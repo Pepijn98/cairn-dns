@@ -532,3 +532,30 @@ test "expired server write deadline closes the stream without a partial reply" {
     try expectPeerClosed(stream.handle);
     try waitForWorkers(&server, 0);
 }
+
+test "UDP byte limit applies to both handler errors and truncated replies" {
+    for ([_]MockServer.Mode{ .fail, .large }) |mode| {
+        var mock = MockServer{ .mode = mode };
+        var server = dns.Server.init(testing.allocator, .{ .port = 0, .tcp = false, .max_udp_size = 12 }, dns.Handler.init(&mock, MockServer.handle));
+        defer server.deinit();
+        try server.start();
+        const c = try dns.Client.connectIp(testing.allocator, "127.0.0.1", server.udp_port.?, .udp);
+        defer c.deinit();
+        try testing.expectError(error.Timeout, c.query("big.example", .a, .{ .timeout_ms = 100 }));
+    }
+}
+
+test "UDP rate window admits one request then drops excess work" {
+    var mock = MockServer{};
+    var server = dns.Server.init(testing.allocator, .{ .port = 0, .tcp = false, .max_udp_requests_per_second = 1 }, dns.Handler.init(&mock, MockServer.handle));
+    defer server.deinit();
+    try server.start();
+    const c = try dns.Client.connectIp(testing.allocator, "127.0.0.1", server.udp_port.?, .udp);
+    defer c.deinit();
+    var first = try c.query("test.local", .a, .{ .timeout_ms = 500 });
+    defer first.deinit();
+    try testing.expectError(error.Timeout, c.query("test.local", .a, .{ .timeout_ms = 100 }));
+    std.Thread.sleep(std.time.ns_per_s);
+    var next = try c.query("test.local", .a, .{ .timeout_ms = 500 });
+    defer next.deinit();
+}
