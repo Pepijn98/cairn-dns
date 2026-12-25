@@ -49,7 +49,8 @@ commands above do not require the continuous engine or any running DNS service.
 
 Run [the loopback demo](examples/stats.zig) to see a table update every ten
 queries. It deliberately includes five missing names and five UDP replies
-that require TCP fallback. The sample uses no external resolver.
+that require TCP fallback. The sample uses no external resolver. For a
+comparison without pauses, see [DNS lookup stats](#dns-lookup-stats).
 
 ```sh
 zig build stats
@@ -269,3 +270,27 @@ UDP and TCP handlers can poll `ctx.cancelled()` during the callback to detect
 server shutdown. Use finite waits and return promptly when signalled. Never
 retain a request context or operation beyond its callback. Shutdown joins
 workers and cannot forcibly terminate a blocked application callback.
+
+## DNS lookup stats
+
+Run `zig build stats -Doptimize=ReleaseSafe -- --summary` to compare lookup
+paths against the [loopback resolver](examples/stats.zig). This sample used
+Zig 0.15.2 on Windows x86-64, one lookup at a time with no pauses.
+
+```text
+Lookup              Queries       QPS   p50 ms   p95 ms   p99 ms   RX B/q   Fallbacks
+A (UDP)                 200    3914.2    0.243    0.330    0.411       43           0
+AAAA (UDP)              200    4128.6    0.235    0.306    0.332       55           0
+NXDOMAIN (UDP)          200    4042.2    0.237    0.299    0.497       30           0
+40 A (TCP reused)       200   14194.7    0.068    0.100    0.196      668           0
+40 A (UDP -> TCP)       200      30.8   30.749   46.055   46.761      696         200
+```
+
+All 1,000 lookups returned the expected result, including 200 NXDOMAIN
+responses for a missing name. No lookup timed out or returned SERVFAIL.
+
+The last two rows fetch the same 40 IPv4 addresses. The 668-byte answer
+exceeds the resolver's 512-byte UDP limit. In the final row, the client
+receives a 28-byte truncated reply before retrying on a new TCP connection.
+`RX B/q` counts DNS payload bytes received per lookup across both transports.
+Latency percentiles include the time spent retrying.

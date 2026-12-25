@@ -1,4 +1,4 @@
-//! Run with zig build stats or zig build stats -- --prometheus.
+//! Run zig build stats, optionally followed by -- --summary or -- --prometheus.
 //! All traffic stays on loopback. Missing names and TCP retries are intentional.
 const std = @import("std");
 const dns = @import("dns");
@@ -31,18 +31,24 @@ pub fn main() !void {
     const args = try std.process.argsAlloc(allocator);
     defer std.process.argsFree(allocator, args);
     const prometheus = args.len == 2 and std.mem.eql(u8, args[1], "--prometheus");
-    if (args.len > 1 and !prometheus) return error.ExpectedPrometheusFlag;
+    const summary = args.len == 2 and std.mem.eql(u8, args[1], "--summary");
+    if (args.len > 1 and !prometheus and !summary) return error.ExpectedStatsOption;
 
     var resolver = Resolver{};
     var server = dns.Server.init(allocator, .{ .host = "127.0.0.1", .port = 0 }, dns.Handler.init(&resolver, Resolver.handle));
     defer server.deinit();
     try server.start();
-    const client = try dns.Client.connectIp(allocator, "127.0.0.1", server.udp_port.?, .udp);
-    defer client.deinit();
 
     var buffer: [4096]u8 = undefined;
     var stdout = std.fs.File.stdout().writer(&buffer);
     const out = &stdout.interface;
+    if (summary) {
+        try printSummary(allocator, server.udp_port.?, out);
+        return out.flush();
+    }
+
+    const client = try dns.Client.connectIp(allocator, "127.0.0.1", server.udp_port.?, .udp);
+    defer client.deinit();
     var previous = client.stats();
     if (!prometheus) {
         try out.writeAll("DNS client  /  loopback demo\n\n  Queries     QPS       OK     Mean ms     P95 ms   NXDOMAIN   Fallbacks\n");
@@ -80,4 +86,63 @@ pub fn main() !void {
         });
     }
     try out.flush();
+}
+
+fn printSummary(allocator: std.mem.Allocator, port: u16, out: *std.Io.Writer) !void {
+    const scenarios = [_]struct {
+        label: []const u8,
+        name: []const u8 = "demo.test",
+        transport: dns.client.Transport = .udp,
+        aaaa: bool = false,
+        answers: ?usize = 1, // null expects NXDOMAIN
+    }{
+        .{ .label = "A (UDP)" },
+        .{ .label = "AAAA (UDP)", .aaaa = true },
+        .{ .label = "NXDOMAIN (UDP)", .name = "missing.test", .answers = null },
+        .{ .label = "40 A (TCP reused)", .name = "large.test", .transport = .tcp, .answers = 40 },
+        .{ .label = "40 A (UDP -> TCP)", .name = "large.test", .answers = 40 },
+    };
+
+    try out.writeAll("Lookup              Queries       QPS   p50 ms   p95 ms   p99 ms   RX B/q   Fallbacks\n");
+    for (scenarios) |scenario| {
+        const client = try dns.Client.connectIp(allocator, "127.0.0.1", port, scenario.transport);
+        defer client.deinit();
+
+        // Time complete lookups, including any TCP retry, without the demo's pauses.
+        var samples: [200]u64 = undefined;
+        const before = client.stats();
+        var timer = try std.time.Timer.start();
+        for (&samples) |*ns| {
+            const result = if (scenario.aaaa)
+                client.lookupAaaa(scenario.name, 0)
+            else
+                client.lookupA(scenario.name, 0);
+            if (result) |addresses| {
+                defer allocator.free(addresses);
+                if (scenario.answers != addresses.len) return error.UnexpectedAnswer;
+            } else |err| {
+                if (err != error.NameError or scenario.answers != null) return err;
+            }
+            ns.* = timer.lap();
+        }
+        const now = client.stats();
+        const received = now.udp.bytes_received + now.tcp.bytes_received;
+        std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
+        try out.print("{s:<18} {d:8} {d:9.1} {d:8.3} {d:8.3} {d:8.3} {d:8} {d:11}\n", .{
+            scenario.label,
+            now.completed(),
+            now.qpsSince(&before),
+            percentileMs(&samples, 50),
+            percentileMs(&samples, 95),
+            percentileMs(&samples, 99),
+            received / now.completed(),
+            now.tcp_fallbacks,
+        });
+        try out.flush();
+    }
+}
+
+fn percentileMs(sorted_ns: []const u64, p: u8) f64 {
+    const rank = (sorted_ns.len * p + 99) / 100;
+    return @as(f64, @floatFromInt(sorted_ns[rank - 1])) / std.time.ns_per_ms;
 }
