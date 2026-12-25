@@ -156,7 +156,7 @@ fn exchange(self: *Client, msg: protocol.Message, opts: QueryOptions) Error![]u8
 }
 
 fn exchangeUdp(self: *Client, pending: *PendingQuery, encoded: []const u8, deadline: net.Deadline) Error![]u8 {
-    const sock = posix.socket(self.server.any.family, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, posix.IPPROTO.UDP) catch return error.SocketError;
+    const sock = posix.socket(self.server.any.family, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, posix.IPPROTO.UDP) catch |err| return core.socketError(err);
     defer net.closeSocket(sock);
     net.disableUdpConnReset(sock);
     net.connectUntil(sock, self.server, deadline) catch |err| return ioError(err);

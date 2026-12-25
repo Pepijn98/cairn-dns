@@ -42,6 +42,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const test_files = [_][]const u8{
+        "src/client.zig", // Internal tests can exercise private transport helpers.
         "tests/protocol_tests.zig",
         "tests/srv_tests.zig",
         "tests/client_tests.zig",

@@ -12,6 +12,7 @@ const Batch = struct {
 const Worker = struct {
     samples: []u64,
     failure: ?anyerror = null,
+    failed_query: usize = 0,
 
     fn run(self: *Worker, batch: *Batch) void {
         _ = batch.ready.fetchAdd(1, .release);
@@ -24,6 +25,7 @@ const Worker = struct {
     fn measure(self: *Worker, batch: *Batch) !void {
         var timer = try std.time.Timer.start();
         for (self.samples, 1..) |*ns, i| {
+            errdefer self.failed_query = i;
             const large = i % batch.every == 0;
             const addresses = try batch.client.lookupA(if (large) "large.test" else "demo.test", 80);
             const count = addresses.len;
@@ -64,7 +66,14 @@ fn trial(allocator: std.mem.Allocator, handler: dns.Handler, out: *std.Io.Writer
     for (threads[0..started]) |t| t.join();
     started = 0;
     const duration = timer.read();
-    for (workers[0..callers]) |w| if (w.failure) |err| return err;
+    for (workers[0..callers], 1..) |w, index| {
+        if (w.failure) |err| {
+            std.debug.print("Pool benchmark failed with {s} (callers={d}, fallback={d}%, cap={d}, worker={d}, query={d})\n", .{
+                @errorName(err), callers, 100 / every, limit, index, w.failed_query,
+            });
+            return err;
+        }
+    }
 
     const s = client.stats();
     if (s.outcomes.ok != samples.len or s.tcp_fallback.ok != samples.len / every or

@@ -158,7 +158,8 @@ fn printSummary(allocator: std.mem.Allocator, port: u16, out: *std.Io.Writer, po
         var samples: [200]u64 = undefined;
         const before = client.stats();
         var timer = try std.time.Timer.start();
-        for (&samples) |*ns| {
+        for (&samples, 1..) |*ns, i| {
+            errdefer std.debug.print("Lookup benchmark failed (scenario={s}, query={d})\n", .{ scenario.label, i });
             const result = if (scenario.aaaa)
                 client.lookupAaaa(scenario.name, 0)
             else

@@ -455,6 +455,11 @@ try srv.start();
 
 ### Response handling
 
+Socket creation and connection errors preserve `error.SystemResources` when
+the OS reports resource exhaustion. This includes Windows `WSAENOBUFS`
+(10055) during UDP connect. Benchmark lookup errors include the scenario
+and query index on stderr.
+
 Unicast UDP uses a fresh connected socket per request. Generated IDs are randomized.
 Concurrent explicit requests with the same ID return `error.TransactionInUse`.
 Raw `query` exposes the DNS flags and response code. Typed lookups retry truncated

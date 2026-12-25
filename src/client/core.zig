@@ -136,7 +136,7 @@ pub const Client = struct {
     }
 
     fn openTcp(server: std.net.Address, deadline: net.Deadline) Error!posix.socket_t {
-        const sock = posix.socket(server.any.family, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, posix.IPPROTO.TCP) catch return error.SocketError;
+        const sock = posix.socket(server.any.family, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, posix.IPPROTO.TCP) catch |err| return socketError(err);
         errdefer net.closeSocket(sock);
         net.setKeepAlive(sock);
         connectTcpUntil(sock, server, deadline) catch |err| return ioError(err);
@@ -210,7 +210,7 @@ pub const Client = struct {
         // and a fresh OS-selected source port for every concurrent request).
         if (!is_multicast) return initWithSocket(allocator, null, server, .udp, default_timeout_ms, false, null);
         const family = server.any.family;
-        const sock = posix.socket(family, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, posix.IPPROTO.UDP) catch return error.SocketError;
+        const sock = posix.socket(family, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, posix.IPPROTO.UDP) catch |err| return socketError(err);
         errdefer net.closeSocket(sock);
 
         net.disableUdpConnReset(sock);
@@ -325,8 +325,13 @@ pub fn operation(self: *Client) Operation {
 
 pub const connectWithDeadline = Client.connectWithDeadline;
 
+pub fn socketError(err: posix.SocketError) Error {
+    return if (err == error.SystemResources) error.SystemResources else error.SocketError;
+}
+
 pub fn ioError(err: anyerror) Error {
     return switch (err) {
+        error.SystemResources => error.SystemResources,
         error.Cancelled => error.Cancelled,
         error.Timeout, error.ConnectionTimedOut => error.Timeout,
         error.ConnectionClosed, error.ConnectionResetByPeer, error.BrokenPipe => error.ConnectionClosed,
