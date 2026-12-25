@@ -83,27 +83,76 @@ how often another fallback arrives before a connection expires.
 
 ## Modules & Layout
 
-Exports a single package module named `dns` (`src/root.zig`):
+Import `dns` through [src/root.zig](src/root.zig). The package exposes both
+short names such as `dns.Client` and `dns.Message` and the existing namespaces
+such as `dns.client.Config` and `dns.protocol.Reader`. Applications can keep
+using those names as the implementation moves between files.
 
-- `src/protocol.zig` — `Header`, `Options` (`packed struct(u16)`), `Opcode`, `Rcode`, `RecordType`, `Class`, `Name` (`[]const u8`), `Question`, `Record` (tagged union `Data`), `Mx`, `Srv`, `Soa`, `Txt` (zero-copy RFC 1035 character strings), `Parsed(T)` (arena-backed decoding), zero-allocation wire name compression, `encodeInto` / `encodeAlloc` / `encode`, and `FrameDecoder` / `encodeFrame`.
-- `src/srv.zig` — RFC 2782 SRV ordering (`order`), dot-target handling (`applyDotTarget`), `AdditionalPlan`, and `Resolved`.
-- `src/net.zig` — Shared cross-platform UDP/TCP/multicast socket helpers (uses `ws2_32` directly on Windows), reverse-DNS formatters, and `ResolvConf` parser.
-- `src/client.zig` — Thread-safe `Client` with background response demultiplexing, `Config`, `QueryOptions`, `query`, `lookupA`, `lookupAaaa`, `lookupSrv`, `resolveSrv`, `srvConnect`, `lookupNs`, `lookupSoa`, `reverseIpv4`, `reverseIpv6`, and `cancelAll`.
-- `src/tcp_pool.zig` — Optional per-client TCP fallback pool, exclusive socket leases and idle expiry.
-- `src/stats.zig` — Per-client snapshots, latency histograms, throughput and Prometheus text export.
-- `src/multicast.zig` — RFC 6762 `MulticastClient` (`224.0.0.251:5353` / `ff02::fb:5353`, interface pinning, multi-response `queryMulticast` with `id = 0` and `rd = false`).
-- `src/server.zig` — Threaded UDP/TCP `Server` with `Handler.init` (matching `std.Random.init`), per-request arenas, UDP `tc` truncation, and `server_failure` responses on handler errors.
+| Area | Where to start |
+| --- | --- |
+| [Client API](src/client.zig) | [Core](src/client/core.zig) owns client state, connection setup, cancellation and shutdown. |
+| Query I/O | [Exchange](src/client/exchange.zig) registers queries, writes requests and receives unicast UDP replies. The [reader](src/client/reader.zig) dispatches TCP and multicast replies and wakes pending callers. |
+| Resolution | [Typed lookups](src/client/lookup.zig) check DNS status and follow CNAMEs. [Discovery](src/client/discovery.zig) uses [SRV ordering](src/srv.zig) and enforces the service policy across follow-up lookups. |
+| TCP fallback | [Fallback](src/client/fallback.zig) retries a truncated UDP reply within the original deadline. The optional [pool](src/client/tcp_pool.zig) manages exclusive leases and idle expiry. |
+| Multicast | [MulticastClient](src/multicast.zig) selects the interface and sends mDNS queries. [Collection](src/client/multicast.zig) matches, deduplicates and limits responses. |
+| [Protocol API](src/protocol.zig) | [Type definitions](src/protocol/types.zig) cover headers, names, records and TXT data. The [reader](src/protocol/reader.zig) validates wire data and bounds allocation. The [writer](src/protocol/writer.zig) compresses names. [Framing](src/protocol/frame.zig) handles TCP length prefixes. |
+| Monitoring | [Client statistics](src/stats.zig) track outcomes and latency histograms. The [Prometheus exporter](src/stats/prometheus.zig) serializes snapshots. |
+| Networking | [Socket helpers](src/net.zig) cover UDP, TCP, multicast, deadlines and resolver configuration. [Windows TCP setup](src/windows_connect.zig) uses Winsock. |
+| Server | [Server](src/server.zig) runs UDP and TCP handlers with per-request arenas, UDP truncation and connection limits. |
 
 ## Build & Test
 
 ```sh
 zig build
 zig build test --summary all
+zig build test -Doptimize=ReleaseSafe --summary all
 ```
 
 Tests run offline. Network integration tests use loopback. The normal suite includes
 256 deterministic parser cases, a compressed wire fixture with allocation-failure
 checks, and the seed corpus for Zig's native label fuzz target.
+
+The [client](tests/client_tests.zig), [server](tests/server_tests.zig),
+[fallback](tests/fallback_tests.zig) and [monitoring](tests/stats_tests.zig)
+suites share [loopback fixtures](tests/support/mock_server.zig).
+[Pooling](tests/pool_tests.zig), [multicast](tests/multicast_tests.zig),
+[SRV](tests/srv_tests.zig) and the [wire protocol](tests/protocol_tests.zig)
+have dedicated suites. Register new test roots in [build.zig](build.zig).
+
+<details>
+<summary>Performance check for the module split</summary>
+
+Five paired Windows x86-64 runs compared `c5b2ab2` with `0e0522c` using Zig
+0.15.2 in ReleaseSafe mode. The builds took turns running first.
+The `--summary` and `--benchmark-pool` workloads above covered 65,000
+lookups per build across 20 scenarios. Selected medians are shown below.
+Latency is in milliseconds across all queries in each scenario.
+
+| Workload | QPS before | QPS after | Change | p95 before → after | p99 before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A over UDP | 4,111.1 | 4,193.1 | +2.0% | 0.327 → 0.315 | 0.414 → 0.388 |
+| AAAA over UDP | 4,247.1 | 4,038.9 | -4.9% | 0.315 → 0.331 | 0.374 → 0.390 |
+| NXDOMAIN over UDP | 4,197.4 | 4,170.7 | -0.6% | 0.319 → 0.320 | 0.365 → 0.370 |
+| 40 A over reused TCP | 16,391.8 | 17,176.2 | +4.8% | 0.088 → 0.088 | 0.129 → 0.099 |
+| 40 A with fresh TCP fallback | 1,180.3 | 1,197.6 | +1.5% | 1.039 → 1.013 | 1.105 → 1.105 |
+| 4 callers, 1% fallback, cap 4 | 14,149.3 | 14,286.3 | +1.0% | 0.367 → 0.356 | 0.529 → 0.536 |
+| 4 callers, 10% fallback, cap 1 | 13,303.7 | 13,194.8 | -0.8% | 0.405 → 0.387 | 0.589 → 0.778 |
+| 4 callers, 10% fallback, cap 4 | 12,868.2 | 13,518.1 | +5.1% | 0.417 → 0.393 | 0.557 → 0.567 |
+| 4 callers, 100% fallback, cap 4 | 9,633.3 | 9,402.5 | -2.4% | 0.491 → 0.503 | 0.589 → 0.612 |
+
+Two scenarios had larger differences in the first comparison. In 20 more
+pairs running only those scenarios, median AAAA throughput went from
+4,190 to 4,242 QPS. With four callers, 10% fallback and a one-connection
+cap, median p99 went from 0.533 to 0.559 ms. The smaller gap in the repeat
+runs makes the size of that tail latency change uncertain.
+
+Repeated runs open thousands of short-lived TCP connections. One pair was
+rerun after the original build returned `NetworkError` and Windows showed
+over 15,000 loopback sockets in `TIME_WAIT`. Only complete pairs are included.
+Allow time for sockets to expire between batches. Loopback measurements vary
+with host load and scheduling.
+
+</details>
 
 ### DNS parser fuzz tests
 
