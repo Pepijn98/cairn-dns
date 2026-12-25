@@ -8,6 +8,7 @@ pub const Allocator = std.mem.Allocator;
 
 pub const Config = struct {
     interface: ?net.MulticastInterface = null,
+    limits: client_mod.MulticastLimits = .{},
     default_timeout_ms: u64 = 5_000,
 };
 
@@ -30,6 +31,7 @@ pub const MulticastClient = struct {
         const inner = try client_mod.Client.createUdp(allocator, mcast_addr, config.default_timeout_ms, true);
         errdefer inner.deinit();
 
+        inner.multicast_limits = config.limits;
         if (use_ipv6) {
             const iface_index: u32 = if (config.interface) |iface| iface.index else 0;
             net.joinMulticastGroupV6(inner.socket.?, mcast_addr.in6.sa.addr, iface_index) catch return error.SocketError;

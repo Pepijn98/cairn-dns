@@ -136,6 +136,7 @@ test "simultaneous zero-ID multicast requests receive their own answers" {
     addr.setPort(try dns.net.localPort(sock));
     const mc = try dns.MulticastClient.connectToAddress(testing.allocator, addr, 400);
     defer mc.deinit();
+    mc.inner.multicast_limits.max_responses = 1;
     const names = [_][]const u8{ "a.local", "b.local" };
     var ok = [_]bool{ false, false };
     {
@@ -152,7 +153,7 @@ test "simultaneous zero-ID multicast requests receive their own answers" {
         }
         for (names) |name| {
             const response = dns.Message{ .header = .{ .options = .{ .qr = true } }, .answers = &.{.{ .name = name, .ttl = 60, .data = .{ .ptr = "printer.local" } }} };
-            _ = try posix.sendto(sock, try response.encodeInto(&buf), 0, &peer.any, len);
+            for (0..2) |_| _ = try posix.sendto(sock, try response.encodeInto(&buf), 0, &peer.any, len);
         }
     }
     try testing.expect(ok[0] and ok[1]);
@@ -175,4 +176,36 @@ test "cancelAll returns Cancelled for pending multicast collection" {
     const t = try std.Thread.spawn(.{}, Worker.cancel, .{ mc.inner, sock });
     defer t.join();
     try testing.expectError(error.Cancelled, mc.queryMulticast("demo.local", .ptr, .{}));
+}
+
+test "multicast collection enforces request and shared limits without partial results" {
+    const Responder = struct {
+        fn run(sock: posix.socket_t) void {
+            var peer: std.net.Address = undefined;
+            var len: posix.socklen_t = @sizeOf(std.net.Address);
+            var buf: [512]u8 = undefined;
+            if (!(dns.net.waitReadable(sock, 1500) catch return)) return;
+            _ = dns.net.recvFrom(sock, &buf, 0, &peer.any, &len) catch return;
+            for ([_][]const u8{ "one.local", "two.local" }) |name| {
+                const response = dns.Message{ .header = .{ .options = .{ .qr = true } }, .answers = &.{.{ .name = "demo.local", .ttl = 30, .data = .{ .ptr = name } }} };
+                _ = posix.sendto(sock, response.encodeInto(&buf) catch return, 0, &peer.any, len) catch return;
+            }
+        }
+    };
+    const sock = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM, posix.IPPROTO.UDP);
+    defer dns.net.closeSocket(sock);
+    var addr = try std.net.Address.parseIp("127.0.0.1", 0);
+    try posix.bind(sock, &addr.any, addr.getOsSockLen());
+    addr.setPort(try dns.net.localPort(sock));
+    const mc = try dns.MulticastClient.connectToAddress(testing.allocator, addr, 500);
+    defer mc.deinit();
+    mc.inner.multicast_limits = .{ .max_pending = 0 };
+    try testing.expectError(error.CollectionLimit, mc.queryMulticast("demo.local", .ptr, .{}));
+    for ([_]dns.client.MulticastLimits{ .{ .max_responses = 1 }, .{ .max_bytes = 1 }, .{ .max_total_bytes = 1 } }) |limits| {
+        mc.inner.multicast_limits = limits;
+        const t = try std.Thread.spawn(.{}, Responder.run, .{sock});
+        defer t.join();
+        try testing.expectError(error.CollectionLimit, mc.queryMulticast("demo.local", .ptr, .{}));
+        try testing.expectEqual(@as(usize, 0), mc.inner.multicast_bytes);
+    }
 }

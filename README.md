@@ -154,3 +154,12 @@ Multicast collection returns `error.Cancelled` when cancelled.
 Zero means no available slots or an immediately expired deadline. Completed
 workers are joined by the accept loop. Shutdown interrupts socket waits, but
 application handlers must still return before shutdown can complete.
+
+### Multicast limits
+
+Set `dns.multicast.Config.limits` before starting queries. Defaults allow 16 pending
+collections, 128 distinct packets and 2 MiB per collection, with 8 MiB shared
+across the client. Accounting includes retained packet bytes, estimated decoded
+storage and result entries. Allocator overhead and results already returned to
+the caller are separate. Identical packets are collapsed. Exceeding a limit
+returns error.CollectionLimit and discards the partial collection.
