@@ -38,4 +38,19 @@ pub fn build(b: *std.Build) void {
         const unit_tests = b.addTest(.{ .root_module = test_mod });
         test_step.dependOn(&b.addRunArtifact(unit_tests).step);
     }
+
+    const fuzz_step = b.step("fuzz", "Run reproducible DNS parser property tests");
+    const options = b.addOptions();
+    options.addOption(u64, "seed", b.option(u64, "fuzz-seed", "First DNS case seed") orelse 0);
+    options.addOption(usize, "cases", b.option(usize, "fuzz-cases", "Number of generated DNS messages") orelse 256);
+    const fuzz_mod = b.createModule(.{
+        .root_source_file = b.path("tests/parser_fuzz.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "dns", .module = dns_mod }},
+    });
+    fuzz_mod.addOptions("fuzz_options", options);
+    const parser_tests = b.addRunArtifact(b.addTest(.{ .root_module = fuzz_mod }));
+    test_step.dependOn(&parser_tests.step);
+    fuzz_step.dependOn(&parser_tests.step);
 }

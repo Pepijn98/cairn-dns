@@ -20,7 +20,29 @@ zig build
 zig build test --summary all
 ```
 
-All 30 tests run offline against local loopback servers with `std.testing.allocator` leak detection.
+Tests run offline. Network integration tests use loopback. The normal suite includes
+256 deterministic parser cases, a compressed wire fixture with allocation-failure
+checks, and the seed corpus for Zig's native label fuzz target.
+
+### DNS parser fuzz tests
+
+```sh
+zig build fuzz --summary all
+zig build fuzz -Dfuzz-cases=100000 -Dfuzz-seed=0 -Doptimize=ReleaseSafe
+zig build fuzz -Dfuzz-cases=1 -Dfuzz-seed=12345
+```
+
+The first seed identifies the first generated message. Each subsequent case increments
+it by one. Replay a reported failure with its seed and one case using the same Zig
+version and target. The last command shows an example. The bounded generator in
+`tests/parser_fuzz.zig` checks all record variants over each ten consecutive seeds,
+randomizes section placement, compares decoded values and wire bytes, and checks
+truncated input, binary labels and segmented TCP delivery. It uses fixed buffers.
+The fixture test also checks every incomplete prefix and allocator failure point.
+
+On Zig hosts with native fuzzing support, `zig build fuzz --fuzz` runs the continuous
+binary-label property using Zig's test runner. Stop it with Ctrl+C. The bounded
+commands above do not require the continuous engine or any running DNS service.
 
 ## Usage
 
