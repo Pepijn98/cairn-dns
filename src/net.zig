@@ -207,7 +207,9 @@ pub fn writeUntil(sock: posix.socket_t, data: []const u8, dest: ?std.net.Address
         if (active.load(.acquire) != expected) return error.Cancelled;
         if (deadline.cancelled()) return error.Cancelled;
         if (deadline.remaining() == 0) return error.Timeout;
-        const n = posix.sendto(sock, data[sent..], 0, if (dest) |*addr| &addr.any else null, if (dest) |addr| addr.getOsSockLen() else 0) catch |err| switch (err) {
+        // A peer can close an idle TCP connection just before the next write.
+        const flags: u32 = if (!is_windows and @hasDecl(posix.MSG, "NOSIGNAL") and dest == null) posix.MSG.NOSIGNAL else 0;
+        const n = posix.sendto(sock, data[sent..], flags, if (dest) |*addr| &addr.any else null, if (dest) |addr| addr.getOsSockLen() else 0) catch |err| switch (err) {
             error.WouldBlock => {
                 _ = try waitWritable(sock, deadline);
                 continue;

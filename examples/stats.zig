@@ -1,7 +1,9 @@
-//! Run zig build stats, optionally followed by -- --summary or -- --prometheus.
+//! Run zig build stats, optionally followed by -- --pool, -- --prometheus,
+//! -- --summary or -- --benchmark-pool.
 //! All traffic stays on loopback. Missing names and TCP retries are intentional.
 const std = @import("std");
 const dns = @import("dns");
+const benchmark = @import("pool_benchmark.zig");
 
 const Resolver = struct {
     fn handle(_: *Resolver, arena: std.mem.Allocator, request: dns.Message, _: dns.RequestContext) !dns.Message {
@@ -30,24 +32,42 @@ pub fn main() !void {
     const allocator = std.heap.smp_allocator;
     const args = try std.process.argsAlloc(allocator);
     defer std.process.argsFree(allocator, args);
-    const prometheus = args.len == 2 and std.mem.eql(u8, args[1], "--prometheus");
-    const summary = args.len == 2 and std.mem.eql(u8, args[1], "--summary");
-    if (args.len > 1 and !prometheus and !summary) return error.ExpectedStatsOption;
+    var prometheus = false;
+    var pooled = false;
+    var summary = false;
+    var compare = false;
+    for (args[1..]) |arg| {
+        if (std.mem.eql(u8, arg, "--prometheus")) {
+            prometheus = true;
+        } else if (std.mem.eql(u8, arg, "--pool")) {
+            pooled = true;
+        } else if (std.mem.eql(u8, arg, "--summary")) {
+            summary = true;
+        } else if (std.mem.eql(u8, arg, "--benchmark-pool")) {
+            compare = true;
+        } else return error.ExpectedStatsOption;
+    }
+    if ((compare and args.len != 2) or (prometheus and summary)) return error.IncompatibleOptions;
 
     var resolver = Resolver{};
-    var server = dns.Server.init(allocator, .{ .host = "127.0.0.1", .port = 0 }, dns.Handler.init(&resolver, Resolver.handle));
-    defer server.deinit();
-    try server.start();
-
+    const handler = dns.Handler.init(&resolver, Resolver.handle);
     var buffer: [4096]u8 = undefined;
     var stdout = std.fs.File.stdout().writer(&buffer);
     const out = &stdout.interface;
+    if (compare) return benchmark.run(allocator, handler, out);
+
+    var server = dns.Server.init(allocator, .{ .port = 0 }, handler);
+    defer server.deinit();
+    try server.start();
     if (summary) {
-        try printSummary(allocator, server.udp_port.?, out);
+        try printSummary(allocator, server.udp_port.?, out, pooled);
         return out.flush();
     }
 
-    const client = try dns.Client.connectIp(allocator, "127.0.0.1", server.udp_port.?, .udp);
+    const client = try dns.Client.connect(allocator, .{
+        .server = try std.net.Address.parseIp("127.0.0.1", server.udp_port.?),
+        .tcp_pool = .{ .enabled = pooled },
+    });
     defer client.deinit();
     var previous = client.stats();
     if (!prometheus) {
@@ -90,6 +110,15 @@ pub fn main() !void {
         try out.writeAll("Phase           OK   Failed   Timeout   Cancelled   Mean ms   P95 ms   P99 ms\n");
         try printPhase(out, "TCP connect", &stats.tcp_connect);
         try printPhase(out, "TCP fallback", &stats.tcp_fallback);
+        if (pooled) {
+            const pool = stats.pool;
+            try out.print("\nPool   Created {d}   Reused {d} ({d:.1}% hits)   Misses {d}   Active {d}   Idle {d}\n", .{
+                pool.created, pool.hits, pool.hitPercent(), pool.misses, pool.active, pool.idle,
+            });
+            try out.print("Acquire p95 {d:.3} ms   Waits {d}   Evicted {d} idle / {d} stale   Reconnects {d} ({d} failed)\n", .{
+                pool.acquisition.percentileMs(95), pool.exhaustions, pool.idle_evictions, pool.stale_evictions, pool.reconnect_attempts, pool.reconnect_failures,
+            });
+        }
     }
     try out.flush();
 }
@@ -101,7 +130,7 @@ fn printPhase(out: *std.Io.Writer, label: []const u8, stats: *const dns.TcpStats
     });
 }
 
-fn printSummary(allocator: std.mem.Allocator, port: u16, out: *std.Io.Writer) !void {
+fn printSummary(allocator: std.mem.Allocator, port: u16, out: *std.Io.Writer, pooled: bool) !void {
     const scenarios = [_]struct {
         label: []const u8,
         name: []const u8 = "demo.test",
@@ -118,7 +147,11 @@ fn printSummary(allocator: std.mem.Allocator, port: u16, out: *std.Io.Writer) !v
 
     try out.writeAll("Lookup              Queries       QPS   p50 ms   p95 ms   p99 ms   RX B/q   Fallbacks\n");
     for (scenarios) |scenario| {
-        const client = try dns.Client.connectIp(allocator, "127.0.0.1", port, scenario.transport);
+        const client = try dns.Client.connect(allocator, .{
+            .server = try std.net.Address.parseIp("127.0.0.1", port),
+            .transport = scenario.transport,
+            .tcp_pool = .{ .enabled = pooled and scenario.transport == .udp },
+        });
         defer client.deinit();
 
         // Time complete lookups, including any TCP retry, without the demo's pauses.
@@ -145,17 +178,12 @@ fn printSummary(allocator: std.mem.Allocator, port: u16, out: *std.Io.Writer) !v
             scenario.label,
             now.completed(),
             now.qpsSince(&before),
-            percentileMs(&samples, 50),
-            percentileMs(&samples, 95),
-            percentileMs(&samples, 99),
+            benchmark.percentileMs(&samples, 50),
+            benchmark.percentileMs(&samples, 95),
+            benchmark.percentileMs(&samples, 99),
             received / now.completed(),
             now.tcp_fallbacks,
         });
         try out.flush();
     }
-}
-
-fn percentileMs(sorted_ns: []const u64, p: u8) f64 {
-    const rank = (sorted_ns.len * p + 99) / 100;
-    return @as(f64, @floatFromInt(sorted_ns[rank - 1])) / std.time.ns_per_ms;
 }

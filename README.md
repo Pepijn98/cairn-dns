@@ -32,6 +32,55 @@ succeeded. It reads `SO_ERROR` only on failure. In five paired loopback runs
 against commit `7af7387`, median fallback p95 fell from 13.233 to 0.972 ms
 and p99 from 23.630 to 1.129 ms.
 
+### TCP pooling benchmarks
+
+[TCP pooling](#opt-in-tcp-pooling) is **off by default**. With four concurrent
+callers and 10% of replies truncated, enabling it cut p95 from 1.027 to
+0.397 ms and reduced TCP connections from 80 to 4. At 1% truncation,
+throughput changed little and p95 was slightly higher.
+
+```sh
+zig build stats -Doptimize=ReleaseSafe -- --benchmark-pool
+```
+
+<details>
+<summary>All 15 scenarios and measurement details</summary>
+
+The [benchmark](examples/pool_benchmark.zig) starts a fresh loopback resolver
+and UDP client for each row. Each row covers 800 lookups split evenly across
+callers. Small answers contain one address and large answers require a TCP
+retry to fetch 40 addresses. Timings include the first connection. Percentiles
+use measured times across **all** lookups in the row. Each column shows its
+median across five runs on Windows x86-64 with Zig 0.15.2.
+
+```text
+Callers  Fallback   Cap       QPS   p50 ms   p95 ms   p99 ms  Connects    Hits   Waits
+      1        1%   off    3961.7    0.239    0.301    0.961        8       0       0
+      1        1%     4    4189.9    0.227    0.320    0.371        1       7       0
+      1       10%   off    3214.9    0.248    0.851    0.961       80       0       0
+      1       10%     4    4041.5    0.235    0.339    0.394        1      79       0
+      1      100%   off    1262.6    0.778    0.914    1.059      800       0       0
+      1      100%     4    3287.6    0.295    0.384    0.478        1     799       0
+      4        1%   off   13523.5    0.278    0.366    0.940        8       0       0
+      4        1%     1   13040.3    0.274    0.370    0.502        1       7       3
+      4        1%     4   13802.4    0.271    0.374    0.499        3       5       0
+      4       10%   off   10086.9    0.289    1.027    1.214       80       0       0
+      4       10%     1   12935.9    0.282    0.409    0.603        1      79      14
+      4       10%     4   13515.0    0.274    0.397    0.579        4      76       0
+      4      100%   off    3549.9    1.103    1.360    1.736      800       0       0
+      4      100%     1   10351.5    0.369    0.499    0.617        1     799     332
+      4      100%     4    9308.5    0.410    0.511    0.616        4     796       0
+```
+
+The command prints cap `0` for disabled pooling. Hits count reused connections
+and waits count acquisitions that encountered a full pool. One socket gave
+the highest throughput at 100% fallback, but 332 of 800 acquisitions had to
+wait. Four sockets avoided queueing. All 60,000 lookups returned the expected
+answer count. Real results depend on network latency, resolver behavior and
+how often another fallback arrives before a connection expires.
+
+</details>
+
 ## Modules & Layout
 
 Exports a single package module named `dns` (`src/root.zig`):
@@ -40,6 +89,7 @@ Exports a single package module named `dns` (`src/root.zig`):
 - `src/srv.zig` — RFC 2782 SRV ordering (`order`), dot-target handling (`applyDotTarget`), `AdditionalPlan`, and `Resolved`.
 - `src/net.zig` — Shared cross-platform UDP/TCP/multicast socket helpers (uses `ws2_32` directly on Windows), reverse-DNS formatters, and `ResolvConf` parser.
 - `src/client.zig` — Thread-safe `Client` with background response demultiplexing, `Config`, `QueryOptions`, `query`, `lookupA`, `lookupAaaa`, `lookupSrv`, `resolveSrv`, `srvConnect`, `lookupNs`, `lookupSoa`, `reverseIpv4`, `reverseIpv6`, and `cancelAll`.
+- `src/tcp_pool.zig` — Optional per-client TCP fallback pool, exclusive socket leases and idle expiry.
 - `src/stats.zig` — Per-client snapshots, latency histograms, throughput and Prometheus text export.
 - `src/multicast.zig` — RFC 6762 `MulticastClient` (`224.0.0.251:5353` / `ff02::fb:5353`, interface pinning, multi-response `queryMulticast` with `id = 0` and `rd = false`).
 - `src/server.zig` — Threaded UDP/TCP `Server` with `Handler.init` (matching `std.Random.init`), per-request arenas, UDP `tc` truncation, and `server_failure` responses on handler errors.
@@ -86,6 +136,9 @@ rate is 10% and the client retries five times over TCP. See
 ```sh
 zig build stats
 zig build stats -- --prometheus
+zig build stats -- --pool
+zig build stats -- --pool --prometheus
+zig build stats -Doptimize=ReleaseSafe -- --summary --pool
 ```
 
 Both `Client` and `MulticastClient` expose `stats()`. Each call returns an
@@ -115,12 +168,13 @@ std.debug.print("{d:.1} queries/s, p99 {d:.3} ms, {d} NXDOMAIN\n", .{
 | `udp`, `tcp`, `mdns` | Complete sends, received messages, ignored messages and DNS payload bytes. Receive totals include unmatched packets. TCP framing and network headers are excluded. |
 | `responsesFor(code)`, `truncated_responses` | Matched response headers before typed lookup processing. Each matched packet counts once even when several multicast queries share it. |
 | `udp_truncated_responses`, `udpTruncationPercent()` | Matched unicast UDP replies with TC set, as a count and percentage of matched UDP replies. Includes raw queries. Ignores unmatched packets, TCP and multicast. |
-| `tcp_connect` | TCP socket setup and connection establishment, ending before reader startup. Includes the initial direct connection or each fallback connection on a UDP client. |
+| `tcp_connect` | TCP socket setup and connection establishment, ending before reader startup. Includes direct connects, prewarming and actual fallback connection attempts. Reuse adds no sample. |
 | `tcp_fallback` | TCP retries from the decision to retry through connection, response, cleanup and typed lookup validation. Excludes the original UDP exchange. |
 | `tcp_fallbacks`, `multicast_duplicates` | TCP retries started and duplicate replies suppressed per multicast collection. |
 
-A successful UDP-to-TCP retry contributes **one successful query and two
-sends**. SRV discovery counts the SRV query and each follow-up A or AAAA
+A successful UDP-to-TCP retry normally contributes **one successful query
+and two sends**. Replaying a query on a replacement stream can add another
+TCP send within that same fallback. SRV discovery counts the SRV query and each follow-up A or AAAA
 query separately. A query rejected before sending still has an outcome.
 All counters cover one client's lifetime. Only `qpsSince` uses the interval
 between snapshots. Rates and latency summaries return zero without samples.
@@ -180,6 +234,26 @@ const tcp = dns.Client.connect(allocator, .{
 defer tcp.deinit();
 ```
 
+### Pool monitoring
+
+With `--pool` the demo normally completes five fallbacks with one TCP connect
+and four hits (80% reuse). Inspect `client.stats().pool` for a
+`dns.TcpPoolStats` snapshot. Disabled pools report zeros.
+
+| Field or method | What it measures |
+| --- | --- |
+| `active`, `idle`, `connecting`, `waiting` | Leased sockets, available sockets, in-progress connects and queued callers. |
+| `created` | Successful connections including prewarming. |
+| `hits`, `misses` | A hit leases an idle socket. A miss starts a new connection attempt, including failed attempts and excluding prewarming. |
+| `hitPercent()`, `missPercent()` | Lifetime percentages of hits plus misses. Both return zero before the first decision. |
+| `acquisition` | Time to obtain a socket, including queueing and connecting. Includes failed acquisitions. Use `acquisition.percentileMs(95)`. |
+| `exhaustions` | Acquisitions that had to wait for capacity, counted once each. |
+| `idle_evictions`, `stale_evictions` | Sockets expired by policy and streams discarded after a failed health check or incomplete exchange, including cancellation or timeout. |
+| `reconnect_attempts`, `reconnect_failures` | Replacement connection attempts after stale streams and how many failed to connect. |
+
+Watch `waiting`, `exhaustions` and acquisition p95 together when tuning the cap.
+A high hit rate can coexist with long waits for a busy socket.
+
 ### Prometheus
 
 Pass an existing `*std.Io.Writer` to `try now.writePrometheus(writer)` and
@@ -195,6 +269,10 @@ The `dns_client_tcp_connect` and `dns_client_tcp_fallback` prefixes each expose
 `monitor.writePrometheus(writer)` exports just the TCP connect series. Export
 it separately from per-client series to avoid counting the same connect twice.
 
+The `dns_client_tcp_pool_` prefix covers the four live gauges above, the
+`hit_ratio` and `miss_ratio` gauges (0 to 1), counters named after the fields
+with a `_total` suffix, and the `acquisition_duration_seconds` histogram.
+
 Example PromQL for a single target follows.
 
 ```promql
@@ -203,6 +281,8 @@ histogram_quantile(0.95, sum by (le) (rate(dns_client_query_duration_seconds_buc
 histogram_quantile(0.95, sum by (le) (rate(dns_client_tcp_connect_duration_seconds_bucket[5m])))
 histogram_quantile(0.99, sum by (le) (rate(dns_client_tcp_fallback_duration_seconds_bucket[5m])))
 sum by (outcome) (rate(dns_client_tcp_fallback_completed_total[5m]))
+histogram_quantile(0.95, sum by (le) (rate(dns_client_tcp_pool_acquisition_duration_seconds_bucket[5m])))
+rate(dns_client_tcp_pool_exhaustions_total[5m])
 ```
 
 ## Usage
@@ -234,6 +314,45 @@ pub fn main() !void {
     defer ptrs.deinit();
 }
 ```
+
+### Opt-in TCP pooling
+
+Enable pooling on a long-lived UDP client when typed lookups frequently
+receive truncated replies from the same resolver. Each client owns a separate
+pool. Raw `query` calls still return the truncated UDP reply. Direct TCP
+clients already reuse their connection.
+
+```zig
+const client = try dns.Client.connect(allocator, .{
+    .server = try std.net.Address.parseIp("127.0.0.1", 53),
+    .transport = .udp,
+    .tcp_pool = .{ .enabled = true },
+});
+defer client.deinit();
+```
+
+| `dns.TcpPoolConfig` field | Default | Behavior |
+| --- | ---: | --- |
+| `enabled` | `false` | Enable TCP reuse for typed UDP fallbacks. |
+| `max_connections` | 4 | Cap the total of idle, leased and connecting sockets. Must be positive. |
+| `min_connections` | 0 | Open this many sockets at startup within one shared deadline and keep them from expiring due to idleness. Must be at most the cap. Broken sockets are replaced on demand. |
+| `idle_timeout_ms` | 5000 | Expire idle sockets above the minimum after this interval. Zero closes excess sockets on return. |
+| `stale_retries` | 1 | Maximum replays after a transport failure on a reused socket. Zero disables replay. |
+
+`Client.connect` returns `error.InvalidPoolConfig` for invalid limits or
+if pooling is enabled on a direct TCP client. With the default minimum, no TCP socket opens
+until the first fallback. Timed expiry uses at most one background thread
+per pool, started on demand.
+
+Each fallback borrows the most recently returned usable socket exclusively.
+When all slots are busy, callers wait within the original lookup deadline.
+Idle sockets with a pending close or unexpected data are discarded before
+sending. A failed exchange retires its stream. Timeouts, cancellations and DNS
+errors never trigger a replay. A complete DNS error reply allows reuse.
+
+`cancelAll()` wakes queued callers and cancels in-flight operations. Call
+`close()` to shut down the pool, join callers, then call `deinit()`.
+See [pool monitoring](#pool-monitoring) and the [benchmark results](#tcp-pooling-benchmarks).
 
 ### System DNS (`/etc/resolv.conf` on POSIX)
 
@@ -300,7 +419,7 @@ The parser limits each message to 65535 wire bytes and a 4 MiB logical decode bu
 
 Query timeouts use a monotonic clock and cover serialization, waiting for the
 writer, socket writes and response collection. A TCP fallback shares the
-remaining lookup time. After TCP disconnect, create a new client. Call
+remaining lookup time. After a direct TCP disconnect, create a new client. Call
 `close()` to cancel outstanding operations, join the callers, then `deinit()`.
 Multicast collection returns `error.Cancelled` when cancelled.
 

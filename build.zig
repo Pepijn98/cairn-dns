@@ -45,6 +45,7 @@ pub fn build(b: *std.Build) void {
         "tests/protocol_tests.zig",
         "tests/srv_tests.zig",
         "tests/server_client_tests.zig",
+        "tests/pool_tests.zig",
         "tests/multicast_tests.zig",
     };
 

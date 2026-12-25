@@ -4,6 +4,8 @@ const protocol = @import("protocol.zig");
 const srv = @import("srv.zig");
 const net = @import("net.zig");
 const metrics = @import("stats.zig");
+const pool_mod = @import("tcp_pool.zig");
+pub const TcpPoolConfig = pool_mod.Config;
 const connectTcpUntil = if (net.is_windows) @import("windows_connect.zig").connectUntil else net.connectUntil;
 
 pub const Allocator = std.mem.Allocator;
@@ -14,6 +16,8 @@ pub const Error = error{
     Cancelled,
     Timeout,
     InvalidIpAddress,
+    InvalidPoolConfig,
+    SystemResources,
     ConnectionClosed,
     SocketError,
     NetworkError,
@@ -43,6 +47,8 @@ pub const Config = struct {
     /// Shared totals for direct TCP attempts, including failed connects.
     /// Borrowed for the duration of connect() only.
     tcp_connect_monitor: ?*metrics.TcpConnectMonitor = null,
+    /// Optional per-client TCP connections for typed unicast UDP retries.
+    tcp_pool: TcpPoolConfig = .{},
 };
 
 /// Shared across each lookup, follow-up query and cooperative connector.
@@ -120,6 +126,7 @@ pub const Client = struct {
 
     reader_thread: ?std.Thread = null,
 
+    pool: ?*pool_mod.Pool = null,
     stats_store: metrics.Store,
     // A temporary TCP fallback borrows its parent's counters until it is joined.
     parent_store: ?*metrics.Store = null,
@@ -130,12 +137,20 @@ pub const Client = struct {
 
     /// Safe to poll during queries. The returned copy survives client teardown.
     pub fn stats(self: *Client) metrics.Snapshot {
-        return self.meter().snapshot();
+        var snapshot = self.meter().snapshot();
+        if (self.pool) |pool| snapshot.pool = pool.snapshot();
+        return snapshot;
     }
 
     /// Connects using a `Config`.
     pub fn connect(allocator: Allocator, config: Config) Error!*Client {
-        return connectWithDeadline(allocator, config, net.Deadline.init(config.default_timeout_ms), null);
+        if (config.tcp_pool.enabled and config.transport != .udp) return error.InvalidPoolConfig;
+        const deadline = net.Deadline.init(config.default_timeout_ms);
+        const client = try connectWithDeadline(allocator, config, deadline, null);
+        errdefer client.deinit();
+        if (config.tcp_pool.enabled)
+            client.pool = try pool_mod.Pool.create(client, config.tcp_pool, deadline, openPooledTcp);
+        return client;
     }
 
     fn openTcp(server: std.net.Address, deadline: net.Deadline) Error!posix.socket_t {
@@ -144,6 +159,13 @@ pub const Client = struct {
         net.setKeepAlive(sock);
         connectTcpUntil(sock, server, deadline) catch |err| return ioError(err);
         return sock;
+    }
+
+    fn openPooledTcp(self: *Client, deadline: net.Deadline) Error!posix.socket_t {
+        const start = std.time.Instant.now() catch unreachable;
+        const result = openTcp(self.server, deadline);
+        self.meter().recordConnect(metrics.TcpSample.connection(start, if (result) |_| null else |err| err));
+        return result;
     }
 
     fn connectWithDeadline(allocator: Allocator, config: Config, deadline: net.Deadline, fallback_parent: ?*Client) Error!*Client {
@@ -267,6 +289,7 @@ pub const Client = struct {
         defer self.close_mutex.unlock();
         self.closed.store(true, .release);
         self.cancelAll();
+        if (self.pool) |pool| pool.close();
 
         if (self.reader_thread) |t| {
             t.join();
@@ -283,6 +306,7 @@ pub const Client = struct {
     /// Closes the client and frees its memory. Join all callers before deinit.
     pub fn deinit(self: *Client) void {
         self.close();
+        if (self.pool) |pool| pool.destroy(self.allocator);
         self.pending_unicast.deinit(self.allocator);
         self.pending_multicast.deinit(self.allocator);
         const alloc = self.allocator;
@@ -292,6 +316,7 @@ pub const Client = struct {
     /// Fails all in-flight queries with `error.Cancelled`.
     pub fn cancelAll(self: *Client) void {
         self.failAllPending(error.Cancelled);
+        if (self.pool) |pool| pool.wakeWaiters();
     }
 
     /// Sends a query for `host` and `record_type`.
@@ -613,6 +638,67 @@ pub const Client = struct {
         return msg.questions.len == 0;
     }
 
+    fn pooledFallback(self: *Client, pool: *pool_mod.Pool, host: protocol.Name, kind: protocol.RecordType, op: Operation) Error!protocol.Parsed(protocol.Message) {
+        var retries: u8 = 0;
+        while (true) {
+            const lease = try pool.acquire(op, retries != 0);
+            var healthy = false;
+            defer pool.release(lease, healthy);
+            const response = self.exchangePooled(lease.sock, host, kind, op) catch |err| {
+                try op.check();
+                if (lease.reused and retries < pool.config.stale_retries and
+                    (err == error.ConnectionClosed or err == error.NetworkError))
+                {
+                    retries += 1;
+                    continue;
+                }
+                return err;
+            };
+            healthy = true;
+            return response;
+        }
+    }
+
+    // One borrower owns this stream for a complete framed exchange. Read
+    // exactly one frame at a time, retaining no buffered data across leases.
+    fn exchangePooled(self: *Client, sock: posix.socket_t, host: protocol.Name, kind: protocol.RecordType, op: Operation) Error!protocol.Parsed(protocol.Message) {
+        try op.check();
+        const msg = protocol.Message{
+            .header = .{ .id = std.crypto.random.int(u16), .options = .{ .rd = true } },
+            .questions = &.{.{ .name = host, .type = kind }},
+        };
+        var buf: [65535]u8 = undefined;
+        const encoded = try msg.encodeInto(buf[2..]);
+        std.mem.writeInt(u16, buf[0..2], @intCast(encoded.len), .big);
+        net.writeUntil(sock, buf[0 .. encoded.len + 2], null, op.deadline, &self.closed, false) catch |err| return ioError(err);
+        self.meter().sent(.tcp, encoded.len);
+        while (true) {
+            try readExact(sock, buf[0..2], op);
+            const len = std.mem.readInt(u16, buf[0..2], .big);
+            const packet = buf[0..len];
+            try readExact(sock, packet, op);
+            const matched = matches(msg, packet);
+            self.meter().received(.tcp, packet, matched);
+            if (matched) return protocol.Message.parse(self.allocator, packet);
+        }
+    }
+
+    fn readExact(sock: posix.socket_t, dest: []u8, op: Operation) Error!void {
+        var offset: usize = 0;
+        while (offset < dest.len) {
+            try op.check();
+            const n = net.recv(sock, dest[offset..], 0) catch |err| switch (err) {
+                error.WouldBlock => {
+                    _ = net.waitReadable(sock, try op.deadline.pollMs()) catch return error.NetworkError;
+                    continue;
+                },
+                else => return ioError(err),
+            };
+            if (n == 0) return error.ConnectionClosed;
+            offset += n;
+        }
+    }
+
     /// Keep raw query semantics intact. Only typed lookups interpret DNS status.
     fn lookup(self: *Client, host: protocol.Name, kind: protocol.RecordType) Error!protocol.Parsed(protocol.Message) {
         return self.lookupUntil(host, kind, self.operation());
@@ -628,9 +714,13 @@ pub const Client = struct {
             resp.deinit();
             try op.check();
             request.startFallback();
-            const tcp = try connectWithDeadline(self.allocator, .{ .server = self.server, .transport = .tcp, .default_timeout_ms = deadline.milliseconds() }, deadline, self);
-            defer tcp.deinit();
-            resp = try tcp.queryMessage(host, kind, .{ .operation = op });
+            if (self.pool) |pool| {
+                resp = try self.pooledFallback(pool, host, kind, op);
+            } else {
+                const tcp = try connectWithDeadline(self.allocator, .{ .server = self.server, .transport = .tcp, .default_timeout_ms = deadline.milliseconds() }, deadline, self);
+                defer tcp.deinit();
+                resp = try tcp.queryMessage(host, kind, .{ .operation = op });
+            }
         }
         errdefer resp.deinit();
         try op.check();

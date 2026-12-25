@@ -63,7 +63,7 @@ pub const Latency = struct {
     /// Non-cumulative counts. The last bucket is above the last finite bound.
     buckets: [bounds_us.len + 1]u64 = @splat(0),
 
-    fn observe(self: *Latency, ns: u64) void {
+    pub fn observe(self: *Latency, ns: u64) void {
         if (self.count == 0 or ns < self.min_ns) self.min_ns = ns;
         self.max_ns = @max(self.max_ns, ns);
         self.sum_ns +|= ns;
@@ -179,6 +179,46 @@ fn writeHistogram(w: *std.Io.Writer, comptime duration: []const u8, latency: *co
     try w.print(duration ++ "_count {d}\n", .{latency.count});
 }
 
+/// Per-client gauges and lifetime totals for pooled TCP retries.
+pub const PoolStats = struct {
+    active: u64 = 0,
+    idle: u64 = 0,
+    connecting: u64 = 0,
+    waiting: u64 = 0,
+    hits: u64 = 0,
+    misses: u64 = 0,
+    created: u64 = 0,
+    idle_evictions: u64 = 0,
+    stale_evictions: u64 = 0,
+    exhaustions: u64 = 0,
+    reconnect_attempts: u64 = 0,
+    reconnect_failures: u64 = 0,
+    acquisition: Latency = .{},
+
+    pub fn hitPercent(self: *const PoolStats) f64 {
+        return 100 * ratio(self.hits, self.hits +| self.misses);
+    }
+
+    pub fn missPercent(self: *const PoolStats) f64 {
+        return 100 * ratio(self.misses, self.hits +| self.misses);
+    }
+
+    fn writePrometheus(self: *const PoolStats, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        inline for (.{ "active", "idle", "connecting", "waiting" }) |field| {
+            const name = "dns_client_tcp_pool_" ++ field;
+            try w.print("# TYPE " ++ name ++ " gauge\n" ++ name ++ " {d}\n", .{@field(self, field)});
+        }
+        inline for (.{ "hits", "misses", "created", "idle_evictions", "stale_evictions", "exhaustions", "reconnect_attempts", "reconnect_failures" }) |field| {
+            const name = "dns_client_tcp_pool_" ++ field ++ "_total";
+            try w.print("# TYPE " ++ name ++ " counter\n" ++ name ++ " {d}\n", .{@field(self, field)});
+        }
+        const decisions = self.hits +| self.misses;
+        try w.print("# TYPE dns_client_tcp_pool_hit_ratio gauge\ndns_client_tcp_pool_hit_ratio {d}\n", .{ratio(self.hits, decisions)});
+        try w.print("# TYPE dns_client_tcp_pool_miss_ratio gauge\ndns_client_tcp_pool_miss_ratio {d}\n", .{ratio(self.misses, decisions)});
+        try writeHistogram(w, "dns_client_tcp_pool_acquisition_duration_seconds", &self.acquisition);
+    }
+};
+
 /// A self-contained, point-in-time copy of one client's lifetime statistics.
 /// No domain names, addresses, payloads or client pointers are retained.
 pub const Snapshot = struct {
@@ -198,6 +238,7 @@ pub const Snapshot = struct {
     tcp_connect: TcpStats = .{},
     tcp_fallbacks: u64 = 0,
     tcp_fallback: TcpStats = .{},
+    pool: PoolStats = .{},
     multicast_duplicates: u64 = 0,
 
     /// Includes raw queries. Ignores unmatched datagrams, TCP and multicast.
@@ -279,6 +320,7 @@ pub const Snapshot = struct {
         try writeHistogram(w, "dns_client_query_duration_seconds", &self.latency);
         try self.tcp_connect.writePhase(w, "dns_client_tcp_connect");
         try self.tcp_fallback.writePhase(w, "dns_client_tcp_fallback");
+        try self.pool.writePrometheus(w);
     }
 };
 
@@ -360,7 +402,7 @@ pub const Store = struct {
     }
 };
 
-fn elapsed(start: std.time.Instant, end: std.time.Instant) u64 {
+pub fn elapsed(start: std.time.Instant, end: std.time.Instant) u64 {
     return if (end.order(start) == .lt) 0 else end.since(start);
 }
 
