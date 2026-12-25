@@ -17,6 +17,8 @@ pub const Error = error{
     NetworkError,
     TransactionInUse,
     CollectionLimit,
+    ServiceLimit,
+    DestinationDenied,
     NameError,
     ServerFailure,
     Refused,
@@ -35,6 +37,19 @@ pub const Config = struct {
     server: std.net.Address,
     transport: Transport = .udp,
     default_timeout_ms: u64 = 30_000,
+    srv_policy: srv.Policy = .{},
+};
+
+/// Shared across each lookup, follow-up query and cooperative connector.
+pub const Operation = struct {
+    client: *Client,
+    epoch: u64,
+    deadline: net.Deadline,
+
+    pub fn check(self: Operation) error{ Timeout, Cancelled }!void {
+        if (self.client.closed.load(.acquire) or self.client.cancel_epoch.load(.acquire) != self.epoch) return error.Cancelled;
+        if (self.deadline.remaining() == 0) return error.Timeout;
+    }
 };
 
 pub const QueryOptions = struct {
@@ -82,6 +97,8 @@ pub const Client = struct {
     transport: Transport,
     default_timeout_ms: u64,
     is_multicast: bool,
+    srv_policy: srv.Policy = .{},
+    cancel_epoch: std.atomic.Value(u64) = .init(0),
 
     closed: std.atomic.Value(bool) = .init(false),
     disconnected: std.atomic.Value(bool) = .init(false),
@@ -99,7 +116,7 @@ pub const Client = struct {
 
     /// Connects using a `Config`.
     pub fn connect(allocator: Allocator, config: Config) Error!*Client {
-        return switch (config.transport) {
+        const client = try switch (config.transport) {
             .udp => createUdp(allocator, config.server, config.default_timeout_ms, false),
             .tcp => blk: {
                 const sock = posix.socket(config.server.any.family, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, posix.IPPROTO.TCP) catch return error.SocketError;
@@ -109,6 +126,12 @@ pub const Client = struct {
                 break :blk initWithSocket(allocator, sock, config.server, .tcp, config.default_timeout_ms, false);
             },
         };
+        client.srv_policy = config.srv_policy;
+        return client;
+    }
+
+    fn operation(self: *Client) Operation {
+        return .{ .client = self, .epoch = self.cancel_epoch.load(.acquire), .deadline = net.Deadline.init(self.default_timeout_ms) };
     }
 
     /// Connects to an IP string and port (typically `53`).
@@ -220,6 +243,7 @@ pub const Client = struct {
 
     /// Fails all in-flight queries with `error.Cancelled`.
     pub fn cancelAll(self: *Client) void {
+        _ = self.cancel_epoch.fetchAdd(1, .acq_rel);
         self.failAllPending(error.Cancelled);
     }
 
@@ -493,15 +517,22 @@ pub const Client = struct {
 
     /// Keep raw query semantics intact. Only typed lookups interpret DNS status.
     fn lookup(self: *Client, host: protocol.Name, kind: protocol.RecordType) Error!protocol.Parsed(protocol.Message) {
-        const deadline = net.Deadline.init(self.default_timeout_ms);
-        var resp = try self.query(host, kind, .{});
+        return self.lookupUntil(host, kind, self.operation());
+    }
+
+    fn lookupUntil(self: *Client, host: protocol.Name, kind: protocol.RecordType, op: Operation) Error!protocol.Parsed(protocol.Message) {
+        try op.check();
+        const deadline = op.deadline;
+        var resp = try self.query(host, kind, .{ .timeout_ms = deadline.milliseconds() });
         if (resp.value.header.options.tc and self.transport == .udp and !self.is_multicast) {
             resp.deinit();
+            try op.check();
             const tcp = try connect(self.allocator, .{ .server = self.server, .transport = .tcp, .default_timeout_ms = deadline.milliseconds() });
             defer tcp.deinit();
             resp = try tcp.query(host, kind, .{ .timeout_ms = deadline.milliseconds() });
         }
         errdefer resp.deinit();
+        try op.check();
         const flags = resp.value.header.options;
         if (flags.tc) return error.TruncatedResponse;
         switch (flags.rcode) {
@@ -583,8 +614,14 @@ pub const Client = struct {
         self: *Client,
         host: protocol.Name,
     ) (Error || error{ServiceUnavailable})!protocol.Parsed([]srv.Resolved) {
-        var resp = try self.lookup(host, .srv);
+        return self.resolveSrvUntil(host, self.operation());
+    }
+
+    fn resolveSrvUntil(self: *Client, host: protocol.Name, op: Operation) (Error || error{ServiceUnavailable})!protocol.Parsed([]srv.Resolved) {
+        var resp = try self.lookupUntil(host, .srv, op);
         defer resp.deinit();
+        const policy = self.srv_policy;
+        if (resp.value.answers.len > policy.max_targets) return error.ServiceLimit;
 
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         errdefer arena.deinit();
@@ -617,12 +654,16 @@ pub const Client = struct {
             try from_additional.put(aa, k.*, {});
         }
 
+        var remaining = policy.max_addresses;
         for (plan.targets_needing_lookup) |target| {
-            var a_resp = try self.lookup(target, .a);
+            var a_resp = try self.lookupUntil(target, .a, op);
             defer a_resp.deinit();
-            var aaaa_resp = try self.lookup(target, .aaaa);
+            var aaaa_resp = try self.lookupUntil(target, .aaaa, op);
             defer aaaa_resp.deinit();
 
+            const added = a_resp.value.answers.len + aaaa_resp.value.answers.len;
+            if (added > remaining) return error.ServiceLimit;
+            remaining -= added;
             const gop = try plan.addresses_by_target.getOrPut(aa, target);
             if (!gop.found_existing) gop.value_ptr.* = .empty;
 
@@ -634,6 +675,7 @@ pub const Client = struct {
             }
         }
 
+        var count: usize = 0;
         var resolved: std.ArrayList(srv.Resolved) = .empty;
         try resolved.ensureTotalCapacity(aa, ordered.len);
         for (ordered) |rec| {
@@ -641,7 +683,12 @@ pub const Client = struct {
             var addrs: std.ArrayList(std.net.Address) = .empty;
             if (plan.addresses_by_target.get(target_key)) |list| {
                 for (list.items) |ip| {
-                    try addrs.append(aa, ip.toAddress(rec.data.srv.port));
+                    try op.check();
+                    if (count >= policy.max_addresses) return error.ServiceLimit;
+                    const dest = ip.toAddress(rec.data.srv.port);
+                    if (!policy.permits(rec.data.srv.target, dest)) return error.DestinationDenied;
+                    try addrs.append(aa, dest);
+                    count += 1;
                 }
             }
             try resolved.append(aa, .{
@@ -652,6 +699,7 @@ pub const Client = struct {
             });
         }
 
+        try op.check();
         return .{ .arena = arena, .value = try resolved.toOwnedSlice(aa) };
     }
 
@@ -661,11 +709,16 @@ pub const Client = struct {
         comptime Result: type,
         host: protocol.Name,
         ctx: anytype,
-        comptime connector: fn (@TypeOf(ctx), std.net.Address) anyerror!Result,
+        comptime connector: anytype,
         out_last_error: ?*?anyerror,
     ) srv.Error!Result {
-        var resolved = self.resolveSrv(host) catch |err| switch (err) {
+        const op = self.operation();
+        var resolved = self.resolveSrvUntil(host, op) catch |err| switch (err) {
             error.ServiceUnavailable => return error.ServiceUnavailable,
+            error.ServiceLimit => return error.ServiceLimit,
+            error.DestinationDenied => return error.DestinationDenied,
+            error.Cancelled => return error.Cancelled,
+            error.Timeout => return error.Timeout,
             else => {
                 if (out_last_error) |p| p.* = err;
                 return error.ConnectFailed;
@@ -673,16 +726,32 @@ pub const Client = struct {
         };
         defer resolved.deinit();
 
-        var addrs: std.ArrayList(std.net.Address) = .empty;
-        defer addrs.deinit(self.allocator);
+        var attempts: usize = 0;
+        var last: ?anyerror = null;
+        defer if (out_last_error) |out| {
+            out.* = last;
+        };
         for (resolved.value) |item| {
-            addrs.appendSlice(self.allocator, item.addresses) catch |err| {
-                if (out_last_error) |p| p.* = err;
-                return error.ConnectFailed;
-            };
+            for (item.addresses) |addr| {
+                try op.check();
+                if (attempts >= self.srv_policy.max_attempts) return error.ServiceLimit;
+                attempts += 1;
+                // Existing two-argument connectors remain supported. New
+                // connectors can use the operation to bound their own I/O.
+                const signature = switch (@typeInfo(@TypeOf(connector))) {
+                    .pointer => |p| @typeInfo(p.child).@"fn",
+                    .@"fn" => |f| f,
+                    else => @compileError("expected an SRV connector function"),
+                };
+                const attempt = if (signature.params.len == 3)
+                    connector(ctx, addr, op)
+                else
+                    connector(ctx, addr);
+                if (attempt) |value| return value else |err| last = err;
+                try op.check();
+            }
         }
-
-        return connectInOrder(Result, addrs.items, ctx, connector, out_last_error);
+        return if (attempts == 0) error.NoRecords else error.ConnectFailed;
     }
 
     /// Tries connecting to each address in order until one succeeds.

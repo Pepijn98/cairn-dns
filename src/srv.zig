@@ -11,6 +11,36 @@ pub const Error = error{
     NoRecords,
     /// All connection attempts failed.
     ConnectFailed,
+    Timeout,
+    Cancelled,
+    ServiceLimit,
+    DestinationDenied,
+};
+
+pub const Policy = struct {
+    max_targets: usize = 32,
+    max_addresses: usize = 256,
+    max_attempts: usize = 8,
+    /// Optional application allowlist, evaluated for every destination.
+    allow: ?*const fn (protocol.Name, std.net.Address) bool = null,
+
+    pub fn permits(self: Policy, target: protocol.Name, addr: std.net.Address) bool {
+        if (addr.getPort() == 0) return false;
+        switch (addr.any.family) {
+            std.posix.AF.INET => if (!validV4(@bitCast(addr.in.sa.addr))) return false,
+            std.posix.AF.INET6 => {
+                const ip = addr.in6.sa.addr;
+                if (ip[0] == 0xff or std.mem.allEqual(u8, &ip, 0)) return false;
+                if (std.mem.allEqual(u8, ip[0..10], 0) and ip[10] == 255 and ip[11] == 255 and !validV4(ip[12..16].*)) return false;
+            },
+            else => return false,
+        }
+        return if (self.allow) |allow| allow(target, addr) else true;
+    }
+
+    fn validV4(ip: [4]u8) bool {
+        return ip[0] != 0 and ip[0] < 224;
+    }
 };
 
 /// A resolved SRV target with its associated socket addresses, preserving RFC 2782 order.

@@ -173,3 +173,19 @@ one-second window across all senders before decoding. Set
 All UDP replies use `max_udp_size` (default 512, capped at 65507). The server
 drops a reply if a truncated header and the echoed questions cannot fit.
 Keep UDP handlers short and apply deployment-specific traffic controls upstream.
+
+### SRV operation budgets
+
+`dns.client.Config.srv_policy` defaults to 32 SRV records, 256 resolved addresses
+and 8 connection attempts. `resolveSrv` and `srvConnect` share one client timeout
+across a discovery operation. A denied destination fails the entire plan before
+any connector runs. Port zero, unspecified and multicast addresses are rejected.
+Private and loopback destinations remain available for local service discovery.
+Supply `srv_policy.allow(target, address)` to restrict the network and ports
+further. This applies to additional records and follow-up lookups alike.
+
+Connectors can accept a third `dns.client.Operation` argument. Check
+`op.check()` for cancellation and use `op.deadline.milliseconds()` for the
+remaining I/O budget. Two-argument callbacks still work. The library cannot
+interrupt arbitrary callback code or reclaim resources returned by a connector.
+Authenticate discovered services separately.

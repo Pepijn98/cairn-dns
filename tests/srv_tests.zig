@@ -278,3 +278,60 @@ test "resolveSrv single dot target returns ServiceUnavailable" {
 
     try testing.expectError(error.ServiceUnavailable, c.resolveSrv("_svc._tcp.example.com"));
 }
+
+test "SRV policy covers additional and looked-up addresses before connecting" {
+    const Ctx = struct {
+        attempts: usize = 0,
+        fn denyAdditional(_: dns.Name, addr: std.net.Address) bool {
+            return addr.any.family != std.posix.AF.INET or dns.net.ipv4Octets(addr)[0] != 192;
+        }
+        fn denyLookup(_: dns.Name, addr: std.net.Address) bool {
+            return addr.any.family != std.posix.AF.INET6;
+        }
+        fn attempt(self: *@This(), _: std.net.Address) anyerror!void {
+            self.attempts += 1;
+            return error.Refused;
+        }
+        fn cancel(_: *@This(), _: std.net.Address, op: dns.client.Operation) anyerror!void {
+            op.client.cancelAll();
+            return error.Refused;
+        }
+    };
+    var mock = SrvMock{};
+    var server = dns.Server.init(testing.allocator, .{ .port = 0, .tcp = false }, dns.Handler.init(&mock, SrvMock.handle));
+    defer server.deinit();
+    try server.start();
+    const c = try dns.Client.connect(testing.allocator, .{ .server = try std.net.Address.parseIp("127.0.0.1", server.udp_port.?), .srv_policy = .{ .max_targets = 1 } });
+    defer c.deinit();
+    const name = "_svc._tcp.owner.tld0";
+    try testing.expectError(error.ServiceLimit, c.resolveSrv(name));
+    c.srv_policy = .{ .max_addresses = 2 };
+    try testing.expectError(error.ServiceLimit, c.resolveSrv(name));
+    var ctx = Ctx{};
+    c.srv_policy = .{ .allow = Ctx.denyAdditional };
+    try testing.expectError(error.DestinationDenied, c.srvConnect(void, name, &ctx, Ctx.attempt, null));
+    c.srv_policy = .{ .allow = Ctx.denyLookup };
+    try testing.expectError(error.DestinationDenied, c.srvConnect(void, name, &ctx, Ctx.attempt, null));
+    try testing.expectEqual(@as(usize, 0), ctx.attempts);
+    c.srv_policy = .{ .max_attempts = 1 };
+    try testing.expectError(error.ServiceLimit, c.srvConnect(void, name, &ctx, Ctx.attempt, null));
+    try testing.expectEqual(@as(usize, 1), ctx.attempts);
+    try testing.expectError(error.Cancelled, c.srvConnect(void, name, &ctx, Ctx.cancel, null));
+}
+
+test "SRV queries share a single deadline" {
+    const Delayed = struct {
+        mock: SrvMock = .{},
+        fn handle(self: *@This(), a: std.mem.Allocator, q: dns.Message, ctx: dns.RequestContext) anyerror!dns.Message {
+            std.Thread.sleep(70 * std.time.ns_per_ms);
+            return self.mock.handle(a, q, ctx);
+        }
+    };
+    var mock = Delayed{};
+    var server = dns.Server.init(testing.allocator, .{ .port = 0, .tcp = false }, dns.Handler.init(&mock, Delayed.handle));
+    defer server.deinit();
+    try server.start();
+    const c = try dns.Client.connect(testing.allocator, .{ .server = try std.net.Address.parseIp("127.0.0.1", server.udp_port.?), .default_timeout_ms = 160 });
+    defer c.deinit();
+    try testing.expectError(error.Timeout, c.resolveSrv("_svc._tcp.owner.tld0"));
+}
