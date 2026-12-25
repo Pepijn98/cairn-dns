@@ -73,6 +73,14 @@ test "queryMulticast sends ID=0 without RD and collects multiple responses" {
     defer responses.deinit();
 
     try testing.expectEqual(@as(usize, 2), responses.value.len);
+    const stats = mc.stats();
+    try testing.expectEqual(1, stats.queries);
+    try testing.expectEqual(1, stats.query_types.ptr);
+    try testing.expectEqual(1, stats.outcomes.ok);
+    try testing.expectEqual(1, stats.mdns.sent);
+    try testing.expectEqual(2, stats.mdns.received);
+    try testing.expectEqual(2, stats.responsesFor(.no_error));
+    try testing.expectEqual(0, stats.udp.sent);
 }
 
 test "MulticastClient query uses non-zero ID and rd=false" {
@@ -157,6 +165,12 @@ test "simultaneous zero-ID multicast requests receive their own answers" {
         }
     }
     try testing.expect(ok[0] and ok[1]);
+    const stats = mc.stats();
+    try testing.expectEqual(2, stats.queries);
+    try testing.expectEqual(2, stats.peak_in_flight);
+    try testing.expectEqual(2, stats.multicast_duplicates);
+    try testing.expectEqual(4, stats.mdns.received);
+    try testing.expectEqual(0, stats.in_flight);
 }
 
 test "cancelAll returns Cancelled for pending multicast collection" {
@@ -176,6 +190,11 @@ test "cancelAll returns Cancelled for pending multicast collection" {
     const t = try std.Thread.spawn(.{}, Worker.cancel, .{ mc.inner, sock });
     defer t.join();
     try testing.expectError(error.Cancelled, mc.queryMulticast("demo.local", .ptr, .{}));
+    try testing.expectEqual(1, mc.stats().outcomes.cancelled);
+    var empty = try mc.queryMulticast("demo.local", .ptr, .{ .timeout_ms = 40 });
+    defer empty.deinit();
+    try testing.expectEqual(1, mc.stats().outcomes.empty_collection);
+    try testing.expectEqual(0, mc.stats().outcomes.timeout);
 }
 
 test "multicast collection enforces request and shared limits without partial results" {

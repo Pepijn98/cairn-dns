@@ -294,6 +294,25 @@ test "UDP truncation sets TC flag and handler error returns SERVFAIL" {
     var tcp_err = try tcp_client.query("fail.example", .a, .{});
     defer tcp_err.deinit();
     try testing.expectEqual(dns.Rcode.server_failure, tcp_err.value.header.options.rcode);
+
+    const stats = udp_client.stats();
+    try testing.expectEqual(4, stats.queries);
+    try testing.expectEqual(4, stats.query_types.a);
+    try testing.expectEqual(4, stats.completed());
+    try testing.expectEqual(1, stats.outcomes.ok);
+    try testing.expectEqual(1, stats.outcomes.truncated);
+    try testing.expectEqual(2, stats.outcomes.dns_error);
+    try testing.expectEqual(25.0, stats.successPercent());
+    try testing.expectEqual(4, stats.udp.sent);
+    try testing.expectEqual(4, stats.udp.received);
+    try testing.expectEqual(1, stats.tcp_fallbacks);
+    try testing.expectEqual(1, stats.tcp.sent);
+    try testing.expectEqual(1, stats.tcp.received);
+    try testing.expectEqual(2, stats.truncated_responses);
+    try testing.expectEqual(3, stats.responsesFor(.no_error));
+    try testing.expectEqual(2, stats.responsesFor(.server_failure));
+    try testing.expectEqual(2, tcp_client.stats().queries);
+    try testing.expectEqual(0, tcp_client.stats().tcp_fallbacks);
 }
 
 test "Concurrent multi-threaded TCP queries" {
@@ -322,6 +341,17 @@ test "Concurrent multi-threaded TCP queries" {
     for (&threads) |*t| t.join();
 
     try testing.expectEqual(@as(usize, 16), ok.load(.monotonic));
+    const stats = c.stats();
+    try testing.expectEqual(16, stats.queries);
+    try testing.expectEqual(16, stats.query_types.aaaa);
+    try testing.expectEqual(16, stats.outcomes.ok);
+    try testing.expectEqual(16, stats.tcp.received);
+    try testing.expectEqual(16, stats.tcp.sent);
+    try testing.expectEqual(0, stats.in_flight);
+    try testing.expectEqual(16, stats.completed());
+    var samples: u64 = 0;
+    for (stats.latency.buckets) |n| samples += n;
+    try testing.expectEqual(16, samples);
 }
 
 test "Query timeout and cancelAll" {
@@ -346,6 +376,13 @@ test "Query timeout and cancelAll" {
     defer t.join();
 
     try testing.expectError(error.Cancelled, c.query("cancel.example", .a, .{ .timeout_ms = 5_000 }));
+    const stats = c.stats();
+    try testing.expectEqual(2, stats.queries);
+    try testing.expectEqual(1, stats.outcomes.timeout);
+    try testing.expectEqual(1, stats.outcomes.cancelled);
+    try testing.expectEqual(0, stats.in_flight);
+    try testing.expectEqual(0, stats.responsesFor(.no_error));
+    try testing.expect(stats.latency.max_ns > 0);
 }
 
 test "validate echoed questions and distinguish DNS status, owner and class" {
@@ -366,6 +403,16 @@ test "validate echoed questions and distinguish DNS status, owner and class" {
         defer testing.allocator.free(addresses);
         try testing.expectEqual(@as(usize, 1), addresses.len);
         try testing.expectEqual([4]u8{ 127, 0, 0, 1 }, dns.net.ipv4Octets(addresses[0]));
+        const stats = c.stats();
+        const traffic = if (transport == .udp) stats.udp else stats.tcp;
+        try testing.expectEqual(1, traffic.ignored);
+        try testing.expectEqual(5, traffic.received);
+        try testing.expectEqual(2, stats.responsesFor(.no_error));
+        try testing.expectEqual(1, stats.responsesFor(.name_error));
+        try testing.expectEqual(1, stats.responsesFor(.refused));
+        try testing.expectEqual(2, stats.outcomes.ok);
+        try testing.expectEqual(2, stats.outcomes.dns_error);
+        try testing.expectEqual(1, stats.outcomes.timeout);
     }
 }
 
@@ -395,7 +442,15 @@ test "duplicate explicit ID leaves original request registered" {
             if (ready) break;
             std.Thread.sleep(std.time.ns_per_ms);
         } else return error.NotRegistered;
+        const before = c.stats();
+        try testing.expectEqual(1, before.in_flight);
+        try testing.expectEqual(0, before.completed());
         try testing.expectError(error.TransactionInUse, c.send(Worker.msg, .{}));
+        const after = c.stats();
+        try testing.expectEqual(1, after.outcomes.failed);
+        try testing.expectEqual(2, after.peak_in_flight);
+        try testing.expectEqual(after.queries, after.completed() + after.in_flight);
+        try testing.expectEqual(1, before.queries);
     }
     try testing.expect(ok);
 }
@@ -601,6 +656,12 @@ test "cancelAll propagates into an active TCP fallback and stop joins cooperativ
     c.cancelAll();
     try done.timedWait(std.time.ns_per_s);
     try testing.expect(cancelled);
+    const stats = c.stats();
+    try testing.expectEqual(1, stats.queries);
+    try testing.expectEqual(1, stats.tcp_fallbacks);
+    try testing.expectEqual(1, stats.tcp.sent);
+    try testing.expectEqual(1, stats.outcomes.cancelled);
+    try testing.expectEqual(0, stats.in_flight);
     // A new request on the same client uses the next generation.
     var fresh = try c.query("test.local", .a, .{ .timeout_ms = 500 });
     defer fresh.deinit();
@@ -621,4 +682,74 @@ test "shutdown signals cooperative UDP handlers" {
     try handler.entered.timedWait(std.time.ns_per_s);
     server.stop();
     try testing.expect(handler.stopped.load(.acquire));
+}
+
+test "raw and parsed statistics count exact DNS bytes and survive client teardown" {
+    var mock = MockServer{};
+    var server = dns.Server.init(testing.allocator, .{ .port = 0 }, dns.Handler.init(&mock, MockServer.handle));
+    defer server.deinit();
+    try server.start();
+    for ([_]dns.client.Transport{ .udp, .tcp }) |transport| {
+        const msg = dns.Message{ .header = .{ .id = 42 }, .questions = &.{.{ .name = "raw.test", .type = .a }} };
+        var buf: [512]u8 = undefined;
+        const request_len = (try msg.encodeInto(&buf)).len;
+        const snapshot: dns.ClientStats = blk: {
+            const c = try dns.Client.connectIp(testing.allocator, "127.0.0.1", server.tcp_port.?, transport);
+            defer c.deinit();
+            const initial = c.stats();
+            try testing.expectEqual(0, initial.queries);
+            try testing.expectEqual(0.0, initial.latency.meanMs());
+            try testing.expectEqual(0.0, initial.successPercent());
+            const raw = try c.sendRaw(msg, .{});
+            defer testing.allocator.free(raw);
+            var parsed = try c.send(msg, .{});
+            defer parsed.deinit();
+            const now = c.stats();
+            const traffic = if (transport == .tcp) now.tcp else now.udp;
+            try testing.expectEqual(2 * request_len, traffic.bytes_sent);
+            try testing.expectEqual(2 * raw.len, traffic.bytes_received);
+            try testing.expectEqual(2, traffic.sent);
+            try testing.expectEqual(2, now.responsesFor(.no_error));
+            try testing.expect(now.qpsSince(&initial) > 0);
+            try testing.expectEqual(0.0, now.qpsSince(&now));
+            break :blk now;
+        };
+        try testing.expectEqual(2, snapshot.queries);
+        try testing.expectEqual(100.0, snapshot.successPercent());
+        try testing.expect(snapshot.latency.min_ns <= snapshot.latency.max_ns);
+    }
+}
+
+test "snapshot percentiles, rates and cumulative Prometheus histogram" {
+    var sample = dns.ClientStats{ .queries = 4, .elapsed_ns = 2 * std.time.ns_per_s, .in_flight = 1 };
+    sample.query_types.a = 4;
+    sample.outcomes.ok = 2;
+    sample.outcomes.timeout = 1;
+    sample.latency.count = 3;
+    sample.latency.sum_ns = 550_000;
+    sample.latency.max_ns = 400_000;
+    sample.latency.buckets[0] = 1;
+    sample.latency.buckets[1] = 1;
+    sample.latency.buckets[3] = 1;
+    sample.rcodes[0] = 2;
+    try testing.expectEqual(2.0, sample.qpsSince(&.{}));
+    try testing.expectEqual(0.1, sample.latency.percentileMs(50));
+    try testing.expectEqual(0.4, sample.latency.percentileMs(95));
+    try testing.expectEqual(0.0, (dns.ClientStats{}).latency.percentileMs(99));
+    var writer = std.Io.Writer.Allocating.init(testing.allocator);
+    defer writer.deinit();
+    try sample.writePrometheus(&writer.writer);
+    const text = writer.written();
+    for ([_][]const u8{
+        "dns_client_queries_total{type=\"A\"} 4\n",
+        "dns_client_completed_total{outcome=\"timeout\"} 1\n",
+        "dns_client_in_flight 1\n",
+        "dns_client_responses_total{rcode=\"NOERROR\"} 2\n",
+        "dns_client_query_duration_seconds_bucket{le=\"0.0001\"} 2\n",
+        "dns_client_query_duration_seconds_bucket{le=\"+Inf\"} 3\n",
+        "dns_client_query_duration_seconds_count 3\n",
+    }) |line| try testing.expect(std.mem.indexOf(u8, text, line) != null);
+    var buf: [256]u8 = undefined;
+    const summary = try std.fmt.bufPrint(&buf, "{f}", .{sample});
+    try testing.expect(std.mem.indexOf(u8, summary, "66.7% OK") != null);
 }

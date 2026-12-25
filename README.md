@@ -10,6 +10,7 @@ Exports a single package module named `dns` (`src/root.zig`):
 - `src/srv.zig` — RFC 2782 SRV ordering (`order`), dot-target handling (`applyDotTarget`), `AdditionalPlan`, and `Resolved`.
 - `src/net.zig` — Shared cross-platform UDP/TCP/multicast socket helpers (uses `ws2_32` directly on Windows), reverse-DNS formatters, and `ResolvConf` parser.
 - `src/client.zig` — Thread-safe `Client` with background response demultiplexing, `Config`, `QueryOptions`, `query`, `lookupA`, `lookupAaaa`, `lookupSrv`, `resolveSrv`, `srvConnect`, `lookupNs`, `lookupSoa`, `reverseIpv4`, `reverseIpv6`, and `cancelAll`.
+- `src/stats.zig` — Per-client snapshots, latency histograms, throughput and Prometheus text export.
 - `src/multicast.zig` — RFC 6762 `MulticastClient` (`224.0.0.251:5353` / `ff02::fb:5353`, interface pinning, multi-response `queryMulticast` with `id = 0` and `rd = false`).
 - `src/server.zig` — Threaded UDP/TCP `Server` with `Handler.init` (matching `std.Random.init`), per-request arenas, UDP `tc` truncation, and `server_failure` responses on handler errors.
 
@@ -43,6 +44,63 @@ The fixture test also checks every incomplete prefix and allocator failure point
 On Zig hosts with native fuzzing support, `zig build fuzz --fuzz` runs the continuous
 binary-label property using Zig's test runner. Stop it with Ctrl+C. The bounded
 commands above do not require the continuous engine or any running DNS service.
+
+## Monitoring a client
+
+Run [the loopback demo](examples/stats.zig) to see a table update every ten
+queries. It deliberately includes five missing names and five UDP replies
+that require TCP fallback. The sample uses no external resolver.
+
+```sh
+zig build stats
+zig build stats -- --prometheus
+```
+
+Both `Client` and `MulticastClient` expose `stats()`. Each call returns an
+independent `dns.ClientStats` value. You can poll it from another thread
+while queries are running. Stop polling before destroying the client.
+The counters use fixed storage and retain no names, addresses or payloads.
+
+```zig
+const before = client.stats();
+// Run your workload, or wait for the next sampling interval.
+const now = client.stats();
+std.debug.print("{f}\n", .{now});
+std.debug.print("{d:.1} queries/s, p99 {d:.3} ms, {d} NXDOMAIN\n", .{
+    now.qpsSince(&before),
+    now.latency.percentileMs(99),
+    now.responsesFor(.name_error),
+});
+```
+
+| Field or method | What it measures |
+| --- | --- |
+| `queries`, `query_types` | Started DNS queries by type. Unknown types and messages without exactly one question count as `other`. |
+| `in_flight`, `peak_in_flight` | Current and highest simultaneous queries. |
+| `completed()`, `outcomes` | One outcome per completion, including timeouts, cancellations, DNS errors, final truncation, empty multicast collections and other failures. |
+| `successPercent()` | Share of completed queries with a complete NOERROR response, including empty answer sets. A nonempty multicast collection counts as OK. |
+| `latency` | Lifetime min, max and sum in nanoseconds, plus `meanMs()` and `percentileMs(95)`. Includes failures, fallback and time spent collecting multicast responses. Percentiles use histogram upper bounds capped at the observed maximum. |
+| `udp`, `tcp`, `mdns` | Complete sends, received messages, ignored messages and DNS payload bytes. Receive totals include unmatched packets. TCP framing and network headers are excluded. |
+| `responsesFor(code)`, `truncated_responses` | Matched response headers before typed lookup processing. Each matched packet counts once even when several multicast queries share it. |
+| `tcp_fallbacks`, `multicast_duplicates` | TCP retries started and duplicate replies suppressed per multicast collection. |
+
+A successful UDP-to-TCP retry contributes **one successful query and two
+sends**. SRV discovery counts the SRV query and each follow-up A or AAAA
+query separately. A query rejected before sending still has an outcome.
+All counters cover one client's lifetime. Only `qpsSince` uses the interval
+between snapshots. Rates and latency summaries return zero without samples.
+
+### Prometheus
+
+Pass an existing `*std.Io.Writer` to `try now.writePrometheus(writer)` and
+flush it in your application. Each export describes one client. The library
+opens no monitoring port. The exporter uses fixed labels for query type,
+outcome, transport and response code. Example PromQL for a single target follows.
+
+```promql
+sum(rate(dns_client_queries_total[5m])) by (type)
+histogram_quantile(0.95, sum by (le) (rate(dns_client_query_duration_seconds_bucket[5m])))
+```
 
 ## Usage
 

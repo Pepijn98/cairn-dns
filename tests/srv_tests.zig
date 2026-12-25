@@ -264,6 +264,11 @@ test "resolveSrv uses Additional section and falls back for missing targets" {
     try testing.expectEqualStrings("b.beta.tld2", second.srv.target);
     try testing.expect(!second.from_additional);
     try testing.expectEqual(@as(usize, 2), second.addresses.len);
+    const stats = c.stats();
+    try testing.expectEqual(3, stats.queries);
+    try testing.expectEqual(1, stats.query_types.srv);
+    try testing.expectEqual(1, stats.query_types.a);
+    try testing.expectEqual(1, stats.query_types.aaaa);
 }
 
 test "resolveSrv single dot target returns ServiceUnavailable" {

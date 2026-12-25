@@ -17,6 +17,19 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib);
 
+    const stats_demo = b.addExecutable(.{
+        .name = "dns-stats",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/stats.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "dns", .module = dns_mod }},
+        }),
+    });
+    const run_stats = b.addRunArtifact(stats_demo);
+    if (b.args) |args| run_stats.addArgs(args);
+    b.step("stats", "Show DNS client metrics using a loopback resolver").dependOn(&run_stats.step);
+
     const test_step = b.step("test", "Run all unit and loopback integration tests");
 
     const test_files = [_][]const u8{

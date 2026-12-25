@@ -68,6 +68,11 @@ pub const MulticastClient = struct {
         return self;
     }
 
+    /// Includes both single-response queries and multicast collections.
+    pub fn stats(self: *const MulticastClient) @import("stats.zig").Snapshot {
+        return self.inner.stats();
+    }
+
     pub fn close(self: *MulticastClient) void {
         self.inner.close();
     }
