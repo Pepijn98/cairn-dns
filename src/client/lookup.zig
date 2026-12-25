@@ -1,6 +1,7 @@
 //! Typed lookups, DNS status checks and CNAME filtering.
 const std = @import("std");
 const fallback = @import("fallback.zig");
+const exchange = @import("exchange.zig");
 const core = @import("core.zig");
 const protocol = @import("../protocol.zig");
 const net = @import("../net.zig");
@@ -19,7 +20,7 @@ pub fn lookupUntil(self: *Client, host: protocol.Name, kind: protocol.RecordType
     var request = meter(self).begin(kind);
     errdefer |err| request.fail(err);
     try op.check();
-    var resp = try core.queryMessage(self, host, kind, .{ .operation = op });
+    var resp = try exchange.queryMessage(self, host, kind, .{ .operation = op });
     if (resp.value.header.options.tc and self.transport == .udp and !self.is_multicast) {
         resp.deinit();
         try op.check();

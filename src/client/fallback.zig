@@ -1,6 +1,8 @@
 //! TCP retries share the UDP lookup deadline and cancellation generation.
 const std = @import("std");
 const posix = std.posix;
+const exchange = @import("exchange.zig");
+const reader = @import("reader.zig");
 const core = @import("core.zig");
 const protocol = @import("../protocol.zig");
 const net = @import("../net.zig");
@@ -19,7 +21,7 @@ pub fn retry(self: *Client, host: protocol.Name, kind: protocol.RecordType, op: 
         .default_timeout_ms = op.deadline.milliseconds(),
     }, op.deadline, self);
     defer tcp.deinit();
-    return core.queryMessage(tcp, host, kind, .{ .operation = op });
+    return exchange.queryMessage(tcp, host, kind, .{ .operation = op });
 }
 
 fn pooledFallback(self: *Client, pool: *pool_mod.Pool, host: protocol.Name, kind: protocol.RecordType, op: Operation) Error!protocol.Parsed(protocol.Message) {
@@ -61,7 +63,7 @@ fn exchangePooled(self: *Client, sock: posix.socket_t, host: protocol.Name, kind
         const len = std.mem.readInt(u16, buf[0..2], .big);
         const packet = buf[0..len];
         try readExact(sock, packet, op);
-        const matched = core.matches(msg, packet);
+        const matched = reader.matches(msg, packet);
         meter(self).received(.tcp, packet, matched);
         if (matched) return protocol.Message.parse(self.allocator, packet);
     }

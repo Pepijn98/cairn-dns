@@ -1,5 +1,6 @@
 //! Multicast collection, response matching and memory accounting.
 const std = @import("std");
+const exchange = @import("exchange.zig");
 const core = @import("core.zig");
 const protocol = @import("../protocol.zig");
 const net = @import("../net.zig");
@@ -64,7 +65,7 @@ fn collectMessages(self: *Client, msg: protocol.Message, timeout_ms: u64) Error!
         try self.pending_multicast.put(self.allocator, &pending, {});
     }
 
-    core.writeEncoded(self, encoded, deadline, &pending.stop_write) catch |err| {
+    exchange.writeEncoded(self, encoded, deadline, &pending.stop_write) catch |err| {
         self.cache_mutex.lock();
         _ = self.pending_multicast.remove(&pending);
         self.cache_mutex.unlock();
