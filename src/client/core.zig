@@ -45,11 +45,15 @@ pub const Transport = enum {
     tcp,
 };
 
+const default_udp_socket_retries = 2;
+
 pub const Config = struct {
     server: std.net.Address,
     transport: Transport = .udp,
     default_timeout_ms: u64 = 30_000,
     srv_policy: srv.Policy = .{},
+    /// Extra attempts for pre-send UDP resource failures. Zero disables retries.
+    udp_socket_retries: u8 = default_udp_socket_retries,
     /// Shared totals for direct TCP attempts, including failed connects.
     /// Borrowed for the duration of connect() only.
     tcp_connect_monitor: ?*metrics.TcpConnectMonitor = null,
@@ -96,6 +100,7 @@ pub const Client = struct {
     default_timeout_ms: u64,
     is_multicast: bool,
     srv_policy: srv.Policy = .{},
+    udp_socket_retries: u8 = default_udp_socket_retries,
     cancel_epoch: std.atomic.Value(u64) = .init(0),
 
     closed: std.atomic.Value(bool) = .init(false),
@@ -168,6 +173,7 @@ pub const Client = struct {
             },
         };
         client.srv_policy = config.srv_policy;
+        client.udp_socket_retries = config.udp_socket_retries;
         return client;
     }
 

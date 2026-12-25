@@ -21,3 +21,8 @@ test "socket setup preserves resource exhaustion and existing error categories" 
     try expect(error.Cancelled, core.ioError(error.Cancelled));
     try expect(error.ConnectionClosed, core.ioError(error.ConnectionResetByPeer));
 }
+
+test {
+    _ = @import("client/udp_setup.zig");
+    if (@import("builtin").os.tag == .windows) _ = @import("windows_connect.zig");
+}

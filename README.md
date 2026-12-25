@@ -460,7 +460,16 @@ the OS reports resource exhaustion. This includes Windows `WSAENOBUFS`
 (10055) during UDP connect. Benchmark lookup errors include the scenario
 and query index on stderr.
 
-Unicast UDP uses a fresh connected socket per request. Generated IDs are randomized.
+Unicast UDP uses a fresh connected socket per request. If creating or
+connecting the socket returns `error.SystemResources`, the client closes
+any failed socket and retries on a new one. `dns.client.Config.udp_socket_retries`
+defaults to 2 additional attempts. The first is immediate. Later retries
+wait 1 ms each, bounded by the original deadline and cancellation. Set it
+to 0 to disable retries. Once a send starts, the client never replays it
+for a socket resource error. This policy applies to raw and typed unicast
+UDP queries only.
+
+Generated IDs are randomized.
 Concurrent explicit requests with the same ID return `error.TransactionInUse`.
 Raw `query` exposes the DNS flags and response code. Typed lookups retry truncated
 UDP answers over TCP on the same port, follow CNAMEs within the answer section,

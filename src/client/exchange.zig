@@ -1,6 +1,6 @@
 //! Request registration, wire exchanges and serialized writes.
 const std = @import("std");
-const posix = std.posix;
+const udp_setup = @import("udp_setup.zig");
 const core = @import("core.zig");
 const protocol = @import("../protocol.zig");
 const net = @import("../net.zig");
@@ -156,12 +156,8 @@ fn exchange(self: *Client, msg: protocol.Message, opts: QueryOptions) Error![]u8
 }
 
 fn exchangeUdp(self: *Client, pending: *PendingQuery, encoded: []const u8, deadline: net.Deadline) Error![]u8 {
-    const sock = posix.socket(self.server.any.family, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, posix.IPPROTO.UDP) catch |err| return core.socketError(err);
+    const sock = try udp_setup.send(udp_setup.Native{}, self, encoded, deadline, &pending.stop_write);
     defer net.closeSocket(sock);
-    net.disableUdpConnReset(sock);
-    net.connectUntil(sock, self.server, deadline) catch |err| return ioError(err);
-    net.writeUntil(sock, encoded, null, deadline, &pending.stop_write, false) catch |err| return ioError(err);
-    meter(self).sent(.udp, encoded.len);
     var buf: [65535]u8 = undefined;
     while (true) {
         pending.mutex.lock();
