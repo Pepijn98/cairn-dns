@@ -503,8 +503,9 @@ test "failed UDP startup rolls back TCP ownership and allows restart" {
     const listener = try std.posix.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, std.posix.IPPROTO.UDP);
     defer dns.net.closeSocket(listener);
     try std.posix.bind(listener, &addr.any, addr.getOsSockLen());
+    const occupied_port = try dns.net.localPort(listener);
     var mock = MockServer{};
-    var server = dns.Server.init(testing.allocator, .{ .host = "127.0.0.1", .port = try dns.net.localPort(listener) }, dns.Handler.init(&mock, MockServer.handle));
+    var server = dns.Server.init(testing.allocator, .{ .host = "127.0.0.1", .port = occupied_port }, dns.Handler.init(&mock, MockServer.handle));
     defer server.deinit();
     if (server.start()) |_| return error.UnexpectedBind else |err| switch (err) {
         error.AddressInUse, error.AccessDenied => {},
@@ -515,7 +516,11 @@ test "failed UDP startup rolls back TCP ownership and allows restart" {
     try testing.expect(server.udp_port == null and server.tcp_port == null);
     server.config.port = 0;
     try server.start();
-    try testing.expect(server.udp_socket != null and server.tcp_socket != null);
+    const port = try dns.net.localPort(server.tcp_socket.?);
+    try testing.expect(port != 0 and port != occupied_port);
+    try testing.expectEqual(port, try dns.net.localPort(server.udp_socket.?));
+    try testing.expectEqual(port, server.tcp_port.?);
+    try testing.expectEqual(port, server.udp_port.?);
 }
 
 fn waitForWorkers(server: *dns.Server, n: usize) !void {

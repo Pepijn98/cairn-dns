@@ -122,13 +122,19 @@ pub const Server = struct {
 
         self.udp_port = null;
         self.tcp_port = null;
-        const addr = try std.net.Address.parseIp(self.config.host, self.config.port);
+        var addr = try std.net.Address.parseIp(self.config.host, self.config.port);
         // Ephemeral port availability is independent across transports.
         const attempts: usize = if (self.config.port == 0 and self.config.udp and self.config.tcp) 32 else 1;
         for (0..attempts) |i| {
             self.bindSockets(addr) catch |err| switch (err) {
                 error.AddressInUse, error.AccessDenied => {
                     if (i + 1 == attempts) return err;
+                    // Windows can assign consecutive TCP ports inside a UDP
+                    // exclusion larger than our retry budget. Sample the
+                    // dynamic port range independently after the first bind.
+                    if (net.is_windows) {
+                        addr.setPort(std.crypto.random.intRangeAtMost(u16, 49152, 65535));
+                    }
                     continue;
                 },
                 else => return err,
