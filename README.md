@@ -8,7 +8,7 @@ macOS without external dependencies or libc.
 
 ## DNS lookup stats
 
-Windows x86-64, Zig 0.15.2, ReleaseSafe. Each row shows the median of five
+Local Windows x86-64 baseline, Zig 0.15.2, ReleaseSafe. Each row shows the median of five
 runs of 200 sequential lookups against a local resolver. **All 5,000 lookups
 returned the expected result**, including 1,000 NXDOMAIN replies.
 
@@ -28,7 +28,7 @@ opens a new TCP connection. Loopback measurements exclude internet latency.
 connections cut p95 from 1.027 to 0.397 ms and connections from 80 to 4.
 At 1% fallback, p95 rose slightly. [Pooling is opt-in](docs/usage.md#opt-in-tcp-pooling).
 
-[Full results and methodology](docs/benchmarks.md) · [Million-query stress test](docs/benchmarks.md#udp-socket-stress-test)
+[Windows, Linux and macOS results](docs/benchmarks.md#runner-comparison) · [Million-query stress test](docs/benchmarks.md#sustained-load) · [Methodology](docs/benchmarks.md#reproduce-the-run)
 
 ## Quick start
 
