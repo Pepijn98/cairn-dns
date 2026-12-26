@@ -1,0 +1,65 @@
+name: Loopback benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      stress:
+        description: Include the million-query UDP stress test
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: ${{ matrix.os }} / ReleaseSafe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04, macos-15]
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.15.2
+          cache-key: ReleaseSafe
+
+      - name: Record runner hardware
+        shell: bash
+        run: |
+          zig version
+          echo "$RUNNER_OS $RUNNER_ARCH"
+          case "$RUNNER_OS" in
+            Linux)
+              lscpu
+              grep MemTotal /proc/meminfo
+              ;;
+            macOS)
+              sysctl machdep.cpu.brand_string hw.logicalcpu hw.memsize
+              ;;
+            Windows)
+              echo "$PROCESSOR_IDENTIFIER"
+              echo "Logical CPUs: $NUMBER_OF_PROCESSORS"
+              pwsh -NoProfile -Command 'Get-CimInstance Win32_Processor | Select-Object Name; (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory'
+              ;;
+          esac
+
+      - name: Measure lookup paths and TCP pooling
+        shell: bash
+        run: |
+          for round in 1 2 3 4 5; do
+            echo "Round $round"
+            zig build stats -Doptimize=ReleaseSafe --summary all -- --summary
+            zig build stats -Doptimize=ReleaseSafe --summary all -- --benchmark-pool
+          done
+
+      - name: Stress UDP socket setup
+        if: inputs.stress
+        run: zig build stats -Doptimize=ReleaseSafe --summary all -- --stress-udp
