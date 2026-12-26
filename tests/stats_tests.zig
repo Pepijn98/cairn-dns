@@ -2,28 +2,26 @@ const std = @import("std");
 const testing = std.testing;
 const dns = @import("dns");
 const MockServer = @import("support/mock_server.zig").MockServer;
+const RefusedTcp = @import("support/refused_tcp.zig").RefusedTcp;
 
-test "TCP connect reports refusal from a bound port without a listener" {
-    const posix = std.posix;
-    const sock = try posix.socket(posix.AF.INET, posix.SOCK.STREAM, posix.IPPROTO.TCP);
-    defer dns.net.closeSocket(sock);
-    var addr = try std.net.Address.parseIp("127.0.0.1", 0);
-    try posix.bind(sock, &addr.any, addr.getOsSockLen());
-    addr.setPort(try dns.net.localPort(sock));
+test "TCP connect distinguishes an expired deadline from a refused connection" {
+    const refused = try RefusedTcp.init(0);
+    defer refused.deinit();
 
     // A client is never returned, but both attempts remain observable.
     var monitor = dns.TcpConnectMonitor{};
     try testing.expectEqual(0, monitor.stats().completed());
     try testing.expectError(error.Timeout, dns.Client.connect(testing.allocator, .{
-        .server = addr,
+        .server = refused.address,
         .transport = .tcp,
         .default_timeout_ms = 0,
         .tcp_connect_monitor = &monitor,
     }));
     const first = monitor.stats();
     try testing.expectEqual(1, first.timeout);
+    try testing.expectEqual(0, first.failed);
     try testing.expectError(error.NetworkError, dns.Client.connect(testing.allocator, .{
-        .server = addr,
+        .server = refused.address,
         .transport = .tcp,
         .default_timeout_ms = 5000,
         .tcp_connect_monitor = &monitor,

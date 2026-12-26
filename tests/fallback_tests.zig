@@ -3,6 +3,7 @@ const testing = std.testing;
 const dns = @import("dns");
 const MockServer = @import("support/mock_server.zig").MockServer;
 const CooperativeHandler = @import("support/mock_server.zig").CooperativeHandler;
+const RefusedTcp = @import("support/refused_tcp.zig").RefusedTcp;
 
 test "UDP truncation sets TC flag and handler error returns SERVFAIL" {
     const allocator = testing.allocator;
@@ -70,33 +71,32 @@ test "UDP truncation sets TC flag and handler error returns SERVFAIL" {
 }
 
 test "a refused fallback counts against both TCP phases without a TCP send" {
-    const posix = std.posix;
     var mock = MockServer{ .mode = .large };
     var server = dns.Server.init(testing.allocator, .{ .tcp = false }, dns.Handler.init(&mock, MockServer.handle));
     defer server.deinit();
 
-    // Reserve TCP without listening. Use the same port for the UDP responder,
-    // allowing for independent Windows port exclusions on both transports.
+    // Sample both transports together because Windows can exclude different
+    // port ranges for UDP and TCP. Only retry fixture setup.
     for (0..32) |_| {
-        const sock = try posix.socket(posix.AF.INET, posix.SOCK.STREAM, posix.IPPROTO.TCP);
-        defer dns.net.closeSocket(sock);
         server.config.port = std.crypto.random.intRangeAtMost(u16, 49152, 65535);
-        const addr = try std.net.Address.parseIp("127.0.0.1", server.config.port);
-        posix.bind(sock, &addr.any, addr.getOsSockLen()) catch |err| switch (err) {
+        const refused = RefusedTcp.init(server.config.port) catch |err| switch (err) {
             error.AddressInUse, error.AccessDenied => continue,
             else => return err,
         };
+        defer refused.deinit();
         server.start() catch |err| switch (err) {
             error.AddressInUse, error.AccessDenied => continue,
             else => return err,
         };
-        const c = try dns.Client.createUdp(testing.allocator, addr, 5000, false);
+        const c = try dns.Client.createUdp(testing.allocator, refused.address, 5000, false);
         defer c.deinit();
         try testing.expectError(error.NetworkError, c.lookupA("big.example", 80));
         const stats = c.stats();
         try testing.expectEqual(1, stats.tcp_connect.failed);
+        try testing.expectEqual(0, stats.tcp_connect.timeout);
         try testing.expectEqual(1, stats.tcp_connect.completed());
         try testing.expectEqual(1, stats.tcp_fallback.failed);
+        try testing.expectEqual(0, stats.tcp_fallback.timeout);
         try testing.expectEqual(1, stats.tcp_fallback.completed());
         try testing.expectEqual(1, stats.tcp_fallbacks);
         try testing.expectEqual(0, stats.tcp.sent);
