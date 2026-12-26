@@ -14,10 +14,10 @@ test "Server start and stop" {
 }
 
 test "failed UDP startup rolls back TCP ownership and allows restart" {
-    const addr = try std.net.Address.parseIp("127.0.0.1", 0);
-    const listener = try std.posix.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, std.posix.IPPROTO.UDP);
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    const listener = try dns.net.sockets.socket(dns.net.sockets.AF.INET, dns.net.sockets.SOCK.DGRAM, dns.net.sockets.IPPROTO.UDP);
     defer dns.net.closeSocket(listener);
-    try std.posix.bind(listener, &addr.any, addr.getOsSockLen());
+    try dns.net.sockets.bind(listener, addr);
     const occupied_port = try dns.net.localPort(listener);
     var mock = MockServer{};
     var server = dns.Server.init(testing.allocator, .{ .host = "127.0.0.1", .port = occupied_port }, dns.Handler.init(&mock, MockServer.handle));
@@ -45,7 +45,14 @@ fn waitForWorkers(server: *dns.Server, n: usize) !void {
         std.Thread.sleep(std.time.ns_per_ms);
     }
 }
-fn expectPeerClosed(sock: std.posix.socket_t) !void {
+fn connectPeer(addr: std.Io.net.IpAddress) !dns.net.sockets.socket_t {
+    const sock = try dns.net.sockets.socket(dns.net.sockets.AF.INET, dns.net.sockets.SOCK.STREAM, dns.net.sockets.IPPROTO.TCP);
+    errdefer dns.net.closeSocket(sock);
+    try dns.net.sockets.connect(sock, addr);
+    return sock;
+}
+
+fn expectPeerClosed(sock: dns.net.sockets.socket_t) !void {
     try testing.expect(try dns.net.waitReadable(sock, 1500));
     var buf: [1]u8 = undefined;
     const n = dns.net.recv(sock, &buf, 0) catch |err| switch (err) {
@@ -59,14 +66,14 @@ test "connection limit rejects excess clients and reclaims slots before shutdown
     var server = dns.Server.init(testing.allocator, .{ .host = "127.0.0.1", .port = 0, .udp = false, .max_tcp_connections = 1 }, dns.Handler.init(&mock, MockServer.handle));
     defer server.deinit();
     try server.start();
-    const addr = try std.net.Address.parseIp("127.0.0.1", server.tcp_port.?);
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", server.tcp_port.?);
     {
-        const first = try std.net.tcpConnectToAddress(addr);
-        defer first.close();
+        const first = try connectPeer(addr);
+        defer dns.net.closeSocket(first);
         try waitForWorkers(&server, 1);
-        const second = try std.net.tcpConnectToAddress(addr);
-        defer second.close();
-        try expectPeerClosed(second.handle);
+        const second = try connectPeer(addr);
+        defer dns.net.closeSocket(second);
+        try expectPeerClosed(second);
         try testing.expectEqual(@as(usize, 1), server.tcpWorkerCount());
     }
     try waitForWorkers(&server, 0);
@@ -83,12 +90,12 @@ test "idle deadline reclaims incomplete TCP frames" {
     var server = dns.Server.init(testing.allocator, .{ .host = "127.0.0.1", .port = 0, .udp = false, .tcp_idle_timeout_ms = 150 }, dns.Handler.init(&mock, MockServer.handle));
     defer server.deinit();
     try server.start();
-    const addr = try std.net.Address.parseIp("127.0.0.1", server.tcp_port.?);
-    const stream = try std.net.tcpConnectToAddress(addr);
-    defer stream.close();
-    try stream.writeAll(&.{0});
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", server.tcp_port.?);
+    const stream = try connectPeer(addr);
+    defer dns.net.closeSocket(stream);
+    try dns.net.sendAll(stream, &.{0});
     try waitForWorkers(&server, 1);
-    try expectPeerClosed(stream.handle);
+    try expectPeerClosed(stream);
     try waitForWorkers(&server, 0);
 }
 test "expired server write deadline closes the stream without a partial reply" {
@@ -96,15 +103,15 @@ test "expired server write deadline closes the stream without a partial reply" {
     var server = dns.Server.init(testing.allocator, .{ .host = "127.0.0.1", .port = 0, .udp = false, .tcp_write_timeout_ms = 0 }, dns.Handler.init(&mock, MockServer.handle));
     defer server.deinit();
     try server.start();
-    const addr = try std.net.Address.parseIp("127.0.0.1", server.tcp_port.?);
-    const stream = try std.net.tcpConnectToAddress(addr);
-    defer stream.close();
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", server.tcp_port.?);
+    const stream = try connectPeer(addr);
+    defer dns.net.closeSocket(stream);
     const msg = dns.Message{ .questions = &.{.{ .name = "test.local", .type = .a }} };
     var buf: [512]u8 = undefined;
     const frame = try dns.protocol.encodeFrame(testing.allocator, try msg.encodeInto(&buf));
     defer testing.allocator.free(frame);
-    try stream.writeAll(frame);
-    try expectPeerClosed(stream.handle);
+    try dns.net.sendAll(stream, frame);
+    try expectPeerClosed(stream);
     try waitForWorkers(&server, 0);
 }
 

@@ -23,9 +23,9 @@ test "IPv4 and IPv6 formatting" {
     try dns.protocol.formatIp6(v6, &w);
     try testing.expectEqualStrings("2a00:1450:4001:0809:0000:0000:0000:200e", w.buffered());
 
-    const addr = std.net.Address.initIp6(v6, 443, 0, 0);
+    const addr = std.Io.net.IpAddress{ .ip6 = .{ .bytes = v6, .port = 443 } };
     try testing.expectEqual(@as(u16, 443), addr.getPort());
-    try testing.expectEqualSlices(u8, &v6, &addr.in6.sa.addr);
+    try testing.expectEqualSlices(u8, &v6, &addr.ip6.bytes);
 }
 
 test "Options packed struct matches RFC 1035 bit layout" {
@@ -185,11 +185,11 @@ test "Reverse DNS name formatters" {
         dns.net.formatReverseIpv4(&v4_buf, .{ 8, 8, 4, 4 }),
     );
 
-    const ip6 = try std.net.Ip6Address.parse("2001:503:c27::2:30", 0);
+    const ip6 = try std.Io.net.Ip6Address.parse("2001:503:c27::2:30", 0);
     var v6_buf: [72]u8 = undefined;
     try testing.expectEqualStrings(
         "0.3.0.0.2.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.7.2.c.0.3.0.5.0.1.0.0.2.ip6.arpa",
-        dns.net.formatReverseIpv6(&v6_buf, ip6.sa.addr),
+        dns.net.formatReverseIpv6(&v6_buf, ip6.bytes),
     );
 }
 

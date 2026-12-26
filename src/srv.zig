@@ -22,18 +22,17 @@ pub const Policy = struct {
     max_addresses: usize = 256,
     max_attempts: usize = 8,
     /// Optional application allowlist, evaluated for every destination.
-    allow: ?*const fn (protocol.Name, std.net.Address) bool = null,
+    allow: ?*const fn (protocol.Name, std.Io.net.IpAddress) bool = null,
 
-    pub fn permits(self: Policy, target: protocol.Name, addr: std.net.Address) bool {
+    pub fn permits(self: Policy, target: protocol.Name, addr: std.Io.net.IpAddress) bool {
         if (addr.getPort() == 0) return false;
-        switch (addr.any.family) {
-            std.posix.AF.INET => if (!validV4(@bitCast(addr.in.sa.addr))) return false,
-            std.posix.AF.INET6 => {
-                const ip = addr.in6.sa.addr;
+        switch (addr) {
+            .ip4 => if (!validV4(addr.ip4.bytes)) return false,
+            .ip6 => {
+                const ip = addr.ip6.bytes;
                 if (ip[0] == 0xff or std.mem.allEqual(u8, &ip, 0)) return false;
                 if (std.mem.allEqual(u8, ip[0..10], 0) and ip[10] == 255 and ip[11] == 255 and !validV4(ip[12..16].*)) return false;
             },
-            else => return false,
         }
         return if (self.allow) |allow| allow(target, addr) else true;
     }
@@ -47,7 +46,7 @@ pub const Policy = struct {
 pub const Resolved = struct {
     record: protocol.Record,
     srv: protocol.Srv,
-    addresses: []const std.net.Address,
+    addresses: []const std.Io.net.IpAddress,
     from_additional: bool,
 };
 
@@ -176,10 +175,10 @@ pub const AdditionalPlan = struct {
         v4: [4]u8,
         v6: [16]u8,
 
-        pub fn toAddress(self: IpBytes, port: u16) std.net.Address {
+        pub fn toAddress(self: IpBytes, port: u16) std.Io.net.IpAddress {
             return switch (self) {
-                .v4 => |octets| std.net.Address.initIp4(octets, port),
-                .v6 => |addr| std.net.Address.initIp6(addr, port, 0, 0),
+                .v4 => |octets| std.Io.net.IpAddress{ .ip4 = .{ .bytes = octets, .port = port } },
+                .v6 => |addr| std.Io.net.IpAddress{ .ip6 = .{ .bytes = addr, .port = port } },
             };
         }
     };

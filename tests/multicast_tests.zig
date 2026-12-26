@@ -1,6 +1,6 @@
 const std = @import("std");
 const testing = std.testing;
-const posix = std.posix;
+const posix = dns.net.sockets;
 const dns = @import("dns");
 
 test "connect with nil interface preserves default IP_MULTICAST_IF" {
@@ -13,7 +13,7 @@ test "connect with nil interface preserves default IP_MULTICAST_IF" {
 }
 
 test "connect with loopback IPv4 interface pins IP_MULTICAST_IF" {
-    const lo_addr = try std.net.Address.parseIp("127.0.0.1", 0);
+    const lo_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
     const mc = dns.MulticastClient.connect(testing.allocator, .{
         .interface = .{ .name = "loopback", .index = 1, .address = lo_addr },
     }) catch return;
@@ -30,18 +30,17 @@ test "queryMulticast sends ID=0 without RD and collects multiple responses" {
     const responder_sock = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM, posix.IPPROTO.UDP);
     defer dns.net.closeSocket(responder_sock);
 
-    const bind_addr = try std.net.Address.parseIp("127.0.0.1", 0);
-    try posix.bind(responder_sock, &bind_addr.any, bind_addr.getOsSockLen());
+    const bind_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    try posix.bind(responder_sock, bind_addr);
     const port = try dns.net.localPort(responder_sock);
 
     const Responder = struct {
         fn run(sock: posix.socket_t, alloc: std.mem.Allocator) void {
             var buf: [2048]u8 = undefined;
-            var src: std.net.Address = undefined;
-            var src_len: posix.socklen_t = @sizeOf(std.net.Address);
+            var src: std.Io.net.IpAddress = undefined;
 
             if (!(dns.net.waitReadable(sock, 2000) catch return)) return;
-            const n = dns.net.recvFrom(sock, &buf, 0, &src.any, &src_len) catch return;
+            const n = dns.net.recvFrom(sock, &buf, 0, &src) catch return;
 
             var query = dns.Message.parse(alloc, buf[0..n]) catch return;
             defer query.deinit();
@@ -57,7 +56,7 @@ test "queryMulticast sends ID=0 without RD and collects multiple responses" {
                 };
                 var out: [512]u8 = undefined;
                 const bytes = resp.encodeInto(&out) catch return;
-                _ = posix.sendto(sock, bytes, 0, &src.any, src_len) catch return;
+                _ = posix.sendto(sock, bytes, 0, src) catch return;
             }
         }
     };
@@ -65,7 +64,7 @@ test "queryMulticast sends ID=0 without RD and collects multiple responses" {
     const thread = try std.Thread.spawn(.{}, Responder.run, .{ responder_sock, allocator });
     defer thread.join();
 
-    const target = try std.net.Address.parseIp("127.0.0.1", port);
+    const target = try std.Io.net.IpAddress.parse("127.0.0.1", port);
     const mc = try dns.MulticastClient.connectToAddress(allocator, target, 150);
     defer mc.deinit();
 
@@ -92,18 +91,17 @@ test "MulticastClient query uses non-zero ID and rd=false" {
     const responder_sock = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM, posix.IPPROTO.UDP);
     defer dns.net.closeSocket(responder_sock);
 
-    const bind_addr = try std.net.Address.parseIp("127.0.0.1", 0);
-    try posix.bind(responder_sock, &bind_addr.any, bind_addr.getOsSockLen());
+    const bind_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    try posix.bind(responder_sock, bind_addr);
     const port = try dns.net.localPort(responder_sock);
 
     const Responder = struct {
         fn run(sock: posix.socket_t, alloc: std.mem.Allocator) void {
             var buf: [2048]u8 = undefined;
-            var src: std.net.Address = undefined;
-            var src_len: posix.socklen_t = @sizeOf(std.net.Address);
+            var src: std.Io.net.IpAddress = undefined;
 
             if (!(dns.net.waitReadable(sock, 2000) catch return)) return;
-            const n = dns.net.recvFrom(sock, &buf, 0, &src.any, &src_len) catch return;
+            const n = dns.net.recvFrom(sock, &buf, 0, &src) catch return;
 
             var query = dns.Message.parse(alloc, buf[0..n]) catch return;
             defer query.deinit();
@@ -115,14 +113,14 @@ test "MulticastClient query uses non-zero ID and rd=false" {
             };
             var out: [512]u8 = undefined;
             const bytes = resp.encodeInto(&out) catch return;
-            _ = posix.sendto(sock, bytes, 0, &src.any, src_len) catch return;
+            _ = posix.sendto(sock, bytes, 0, src) catch return;
         }
     };
 
     const thread = try std.Thread.spawn(.{}, Responder.run, .{ responder_sock, allocator });
     defer thread.join();
 
-    const target = try std.net.Address.parseIp("127.0.0.1", port);
+    const target = try std.Io.net.IpAddress.parse("127.0.0.1", port);
     const mc = try dns.MulticastClient.connectToAddress(allocator, target, 1000);
     defer mc.deinit();
 
@@ -142,8 +140,8 @@ test "simultaneous zero-ID multicast requests receive their own answers" {
     };
     const sock = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM, posix.IPPROTO.UDP);
     defer dns.net.closeSocket(sock);
-    var addr = try std.net.Address.parseIp("127.0.0.1", 0);
-    try posix.bind(sock, &addr.any, addr.getOsSockLen());
+    var addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    try posix.bind(sock, addr);
     addr.setPort(try dns.net.localPort(sock));
     const mc = try dns.MulticastClient.connectToAddress(testing.allocator, addr, 400);
     defer mc.deinit();
@@ -155,16 +153,15 @@ test "simultaneous zero-ID multicast requests receive their own answers" {
         defer a.join();
         const b = try std.Thread.spawn(.{}, Worker.run, .{ mc, names[1], &ok[1] });
         defer b.join();
-        var peer: std.net.Address = undefined;
-        var len: posix.socklen_t = @sizeOf(std.net.Address);
+        var peer: std.Io.net.IpAddress = undefined;
         var buf: [512]u8 = undefined;
         for (0..2) |_| {
             try testing.expect(try dns.net.waitReadable(sock, 1000));
-            _ = try dns.net.recvFrom(sock, &buf, 0, &peer.any, &len);
+            _ = try dns.net.recvFrom(sock, &buf, 0, &peer);
         }
         for (names) |name| {
             const response = dns.Message{ .header = .{ .options = .{ .qr = true } }, .answers = &.{.{ .name = name, .ttl = 60, .data = .{ .ptr = "printer.local" } }} };
-            for (0..2) |_| _ = try posix.sendto(sock, try response.encodeInto(&buf), 0, &peer.any, len);
+            for (0..2) |_| _ = try posix.sendto(sock, try response.encodeInto(&buf), 0, peer);
         }
     }
     try testing.expect(ok[0] and ok[1]);
@@ -177,10 +174,10 @@ test "simultaneous zero-ID multicast requests receive their own answers" {
 }
 
 test "cancelAll returns Cancelled for pending multicast collection" {
-    const addr = try std.net.Address.parseIp("127.0.0.1", 0);
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
     const sock = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM, posix.IPPROTO.UDP);
     defer dns.net.closeSocket(sock);
-    try posix.bind(sock, &addr.any, addr.getOsSockLen());
+    try posix.bind(sock, addr);
     var dest = addr;
     dest.setPort(try dns.net.localPort(sock));
     const mc = try dns.MulticastClient.connectToAddress(testing.allocator, dest, 1500);
@@ -203,21 +200,20 @@ test "cancelAll returns Cancelled for pending multicast collection" {
 test "multicast collection enforces request and shared limits without partial results" {
     const Responder = struct {
         fn run(sock: posix.socket_t) void {
-            var peer: std.net.Address = undefined;
-            var len: posix.socklen_t = @sizeOf(std.net.Address);
+            var peer: std.Io.net.IpAddress = undefined;
             var buf: [512]u8 = undefined;
             if (!(dns.net.waitReadable(sock, 1500) catch return)) return;
-            _ = dns.net.recvFrom(sock, &buf, 0, &peer.any, &len) catch return;
+            _ = dns.net.recvFrom(sock, &buf, 0, &peer) catch return;
             for ([_][]const u8{ "one.local", "two.local" }) |name| {
                 const response = dns.Message{ .header = .{ .options = .{ .qr = true } }, .answers = &.{.{ .name = "demo.local", .ttl = 30, .data = .{ .ptr = name } }} };
-                _ = posix.sendto(sock, response.encodeInto(&buf) catch return, 0, &peer.any, len) catch return;
+                _ = posix.sendto(sock, response.encodeInto(&buf) catch return, 0, peer) catch return;
             }
         }
     };
     const sock = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM, posix.IPPROTO.UDP);
     defer dns.net.closeSocket(sock);
-    var addr = try std.net.Address.parseIp("127.0.0.1", 0);
-    try posix.bind(sock, &addr.any, addr.getOsSockLen());
+    var addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    try posix.bind(sock, addr);
     addr.setPort(try dns.net.localPort(sock));
     const mc = try dns.MulticastClient.connectToAddress(testing.allocator, addr, 500);
     defer mc.deinit();

@@ -1,5 +1,4 @@
 const std = @import("std");
-const posix = std.posix;
 const protocol = @import("protocol.zig");
 const client_mod = @import("client.zig");
 const net = @import("net.zig");
@@ -19,14 +18,14 @@ pub const MulticastClient = struct {
 
     pub fn connect(allocator: Allocator, config: Config) client_mod.Error!*MulticastClient {
         const use_ipv6 = if (config.interface) |iface|
-            iface.address.any.family == posix.AF.INET6
+            iface.address == .ip6
         else
             false;
 
         const mcast_addr = if (use_ipv6)
-            std.net.Address.parseIp("ff02::fb", 5353) catch return error.InvalidIpAddress
+            std.Io.net.IpAddress.parse("ff02::fb", 5353) catch return error.InvalidIpAddress
         else
-            std.net.Address.parseIp("224.0.0.251", 5353) catch return error.InvalidIpAddress;
+            std.Io.net.IpAddress.parse("224.0.0.251", 5353) catch return error.InvalidIpAddress;
 
         const inner = try client_mod.Client.createUdp(allocator, mcast_addr, config.default_timeout_ms, true);
         errdefer inner.deinit();
@@ -34,7 +33,7 @@ pub const MulticastClient = struct {
         inner.multicast_limits = config.limits;
         if (use_ipv6) {
             const iface_index: u32 = if (config.interface) |iface| iface.index else 0;
-            net.joinMulticastGroupV6(inner.socket.?, mcast_addr.in6.sa.addr, iface_index) catch return error.SocketError;
+            net.joinMulticastGroupV6(inner.socket.?, mcast_addr.ip6.bytes, iface_index) catch return error.SocketError;
             if (config.interface != null) {
                 net.setIPv6MulticastIF(inner.socket.?, iface_index) catch return error.SocketError;
             }
@@ -57,7 +56,7 @@ pub const MulticastClient = struct {
     /// Creates a multicast client targeting an explicit address (useful for loopback tests).
     pub fn connectToAddress(
         allocator: Allocator,
-        address: std.net.Address,
+        address: std.Io.net.IpAddress,
         default_timeout_ms: u64,
     ) client_mod.Error!*MulticastClient {
         const inner = try client_mod.Client.createUdp(allocator, address, default_timeout_ms, true);

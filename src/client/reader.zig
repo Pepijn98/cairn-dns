@@ -19,7 +19,7 @@ pub fn udpReaderLoop(self: *Client) void {
         };
         if (!readable or self.closed.load(.acquire)) continue;
 
-        const n = net.recvFrom(self.socket.?, &buf, 0, null, null) catch |err| switch (err) {
+        const n = net.recvFrom(self.socket.?, &buf, 0, null) catch |err| switch (err) {
             error.WouldBlock, error.ConnectionResetByPeer => continue,
             else => {
                 if (self.closed.load(.acquire)) break;

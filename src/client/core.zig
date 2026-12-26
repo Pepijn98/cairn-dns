@@ -4,7 +4,7 @@ const exchange = @import("exchange.zig");
 const typed = @import("lookup.zig");
 const discovery = @import("discovery.zig");
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("../socket.zig");
 const protocol = @import("../protocol.zig");
 const srv = @import("../srv.zig");
 const net = @import("../net.zig");
@@ -48,7 +48,7 @@ pub const Transport = enum {
 const default_udp_socket_retries = 2;
 
 pub const Config = struct {
-    server: std.net.Address,
+    server: std.Io.net.IpAddress,
     transport: Transport = .udp,
     default_timeout_ms: u64 = 30_000,
     srv_policy: srv.Policy = .{},
@@ -95,7 +95,7 @@ pub const MulticastLimits = struct {
 pub const Client = struct {
     allocator: Allocator,
     socket: ?posix.socket_t,
-    server: std.net.Address,
+    server: std.Io.net.IpAddress,
     transport: Transport,
     default_timeout_ms: u64,
     is_multicast: bool,
@@ -140,8 +140,8 @@ pub const Client = struct {
         return client;
     }
 
-    fn openTcp(server: std.net.Address, deadline: net.Deadline) Error!posix.socket_t {
-        const sock = posix.socket(server.any.family, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, posix.IPPROTO.TCP) catch |err| return socketError(err);
+    fn openTcp(server: std.Io.net.IpAddress, deadline: net.Deadline) Error!posix.socket_t {
+        const sock = posix.socket(posix.family(&server), posix.SOCK.STREAM | posix.SOCK.NONBLOCK, posix.IPPROTO.TCP) catch |err| return socketError(err);
         errdefer net.closeSocket(sock);
         net.setKeepAlive(sock);
         connectTcpUntil(sock, server, deadline) catch |err| return ioError(err);
@@ -184,7 +184,7 @@ pub const Client = struct {
         port: u16,
         transport: Transport,
     ) Error!*Client {
-        const addr = std.net.Address.parseIp(ip, port) catch return error.InvalidIpAddress;
+        const addr = std.Io.net.IpAddress.parse(ip, port) catch return error.InvalidIpAddress;
         return connect(allocator, .{ .server = addr, .transport = transport });
     }
 
@@ -199,7 +199,7 @@ pub const Client = struct {
     /// Connects to the preferred address in `servers`.
     pub fn connectAny(
         allocator: Allocator,
-        servers: []const std.net.Address,
+        servers: []const std.Io.net.IpAddress,
         transport: Transport,
     ) Error!*Client {
         const addr = net.preferredAddress(servers) orelse return error.MissingNameservers;
@@ -208,14 +208,14 @@ pub const Client = struct {
 
     pub fn createUdp(
         allocator: Allocator,
-        server: std.net.Address,
+        server: std.Io.net.IpAddress,
         default_timeout_ms: u64,
         is_multicast: bool,
     ) Error!*Client {
         // Unicast requests use independent connected UDP sockets (peer filtering
         // and a fresh OS-selected source port for every concurrent request).
         if (!is_multicast) return initWithSocket(allocator, null, server, .udp, default_timeout_ms, false, null);
-        const family = server.any.family;
+        const family = posix.family(&server);
         const sock = posix.socket(family, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, posix.IPPROTO.UDP) catch |err| return socketError(err);
         errdefer net.closeSocket(sock);
 
@@ -224,18 +224,18 @@ pub const Client = struct {
         net.setReusePort(sock);
 
         const bind_addr = if (family == posix.AF.INET)
-            std.net.Address.initIp4(.{ 0, 0, 0, 0 }, 0)
+            std.Io.net.IpAddress{ .ip4 = .unspecified(0) }
         else
-            std.net.Address.initIp6(@splat(0), 0, 0, 0);
+            std.Io.net.IpAddress{ .ip6 = .unspecified(0) };
 
-        posix.bind(sock, &bind_addr.any, bind_addr.getOsSockLen()) catch return error.SocketError;
+        posix.bind(sock, bind_addr) catch return error.SocketError;
         return initWithSocket(allocator, sock, server, .udp, default_timeout_ms, is_multicast, null);
     }
 
     fn initWithSocket(
         allocator: Allocator,
         sock: ?posix.socket_t,
-        server: std.net.Address,
+        server: std.Io.net.IpAddress,
         transport: Transport,
         default_timeout_ms: u64,
         is_multicast: bool,
@@ -331,7 +331,7 @@ pub fn operation(self: *Client) Operation {
 
 pub const connectWithDeadline = Client.connectWithDeadline;
 
-pub fn socketError(err: posix.SocketError) Error {
+pub fn socketError(err: anyerror) Error {
     return if (err == error.SystemResources) error.SystemResources else error.SocketError;
 }
 

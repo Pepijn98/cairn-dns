@@ -1,5 +1,5 @@
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("socket.zig");
 const protocol = @import("protocol.zig");
 const net = @import("net.zig");
 
@@ -11,7 +11,7 @@ pub const Transport = enum {
 };
 
 pub const RequestContext = struct {
-    remote_address: std.net.Address,
+    remote_address: std.Io.net.IpAddress,
     transport: Transport,
     running: ?*const std.atomic.Value(bool) = null,
 
@@ -122,7 +122,7 @@ pub const Server = struct {
 
         self.udp_port = null;
         self.tcp_port = null;
-        var addr = try std.net.Address.parseIp(self.config.host, self.config.port);
+        var addr = try std.Io.net.IpAddress.parse(self.config.host, self.config.port);
         // Ephemeral port availability is independent across transports.
         const attempts: usize = if (self.config.port == 0 and self.config.udp and self.config.tcp) 32 else 1;
         for (0..attempts) |i| {
@@ -145,25 +145,25 @@ pub const Server = struct {
         if (self.tcp_socket) |sock| self.tcp_thread = try std.Thread.spawn(.{}, tcpAcceptLoop, .{ self, sock });
     }
 
-    fn bindSockets(self: *Server, addr: std.net.Address) !void {
+    fn bindSockets(self: *Server, addr: std.Io.net.IpAddress) !void {
         var bind_addr = addr;
         var udp: ?posix.socket_t = null;
         var tcp: ?posix.socket_t = null;
         errdefer if (udp) |sock| net.closeSocket(sock);
         errdefer if (tcp) |sock| net.closeSocket(sock);
         if (self.config.tcp) {
-            const sock = try posix.socket(addr.any.family, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, posix.IPPROTO.TCP);
+            const sock = try posix.socket(posix.family(&addr), posix.SOCK.STREAM | posix.SOCK.NONBLOCK, posix.IPPROTO.TCP);
             tcp = sock;
             if (!net.is_windows) try net.setReuseAddr(sock);
-            try posix.bind(sock, &bind_addr.any, bind_addr.getOsSockLen());
+            try posix.bind(sock, bind_addr);
             try posix.listen(sock, 256);
             bind_addr.setPort(try net.localPort(sock));
         }
         if (self.config.udp) {
-            const sock = try posix.socket(addr.any.family, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, posix.IPPROTO.UDP);
+            const sock = try posix.socket(posix.family(&addr), posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, posix.IPPROTO.UDP);
             udp = sock;
             net.disableUdpConnReset(sock);
-            try posix.bind(sock, &bind_addr.any, bind_addr.getOsSockLen());
+            try posix.bind(sock, bind_addr);
             bind_addr.setPort(try net.localPort(sock));
         }
         // Transfer both sockets together. From here on only stop() closes them.
@@ -224,9 +224,8 @@ pub const Server = struct {
             };
             if (!readable or !self.running.load(.acquire)) continue;
 
-            var src_addr: std.net.Address = undefined;
-            var src_len: posix.socklen_t = @sizeOf(std.net.Address);
-            const n = net.recvFrom(sock, &buf, 0, &src_addr.any, &src_len) catch |err| switch (err) {
+            var src_addr: std.Io.net.IpAddress = undefined;
+            const n = net.recvFrom(sock, &buf, 0, &src_addr) catch |err| switch (err) {
                 error.WouldBlock, error.ConnectionResetByPeer => continue,
                 else => {
                     if (!self.running.load(.acquire)) break;
@@ -248,7 +247,7 @@ pub const Server = struct {
         self: *Server,
         sock: posix.socket_t,
         packet: []const u8,
-        remote: std.net.Address,
+        remote: std.Io.net.IpAddress,
     ) void {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
@@ -272,7 +271,7 @@ pub const Server = struct {
             },
             else => return,
         };
-        _ = posix.sendto(sock, final_bytes, 0, &remote.any, remote.getOsSockLen()) catch {};
+        _ = posix.sendto(sock, final_bytes, 0, remote) catch {};
     }
 
     fn tcpAcceptLoop(self: *Server, listen_sock: posix.socket_t) void {
@@ -285,9 +284,8 @@ pub const Server = struct {
             };
             if (!readable or !self.running.load(.acquire)) continue;
 
-            var peer: std.net.Address = undefined;
-            var peer_len: posix.socklen_t = @sizeOf(std.net.Address);
-            const conn_sock = posix.accept(listen_sock, &peer.any, &peer_len, posix.SOCK.NONBLOCK) catch continue;
+            var peer: std.Io.net.IpAddress = undefined;
+            const conn_sock = posix.accept(listen_sock, &peer, posix.SOCK.NONBLOCK) catch continue;
             self.reapWorkers(false);
             if (self.tcpWorkerCount() >= self.config.max_tcp_connections) {
                 net.closeSocket(conn_sock);
@@ -309,7 +307,7 @@ pub const Server = struct {
         }
     }
 
-    fn handleTcpConn(self: *Server, worker: *Worker, conn_sock: posix.socket_t, remote: std.net.Address) void {
+    fn handleTcpConn(self: *Server, worker: *Worker, conn_sock: posix.socket_t, remote: std.Io.net.IpAddress) void {
         defer worker.done.store(true, .release);
         defer net.closeSocket(conn_sock);
 

@@ -82,7 +82,7 @@ fn resolveSrvUntil(self: *Client, host: protocol.Name, op: Operation) (Error || 
     try resolved.ensureTotalCapacity(aa, ordered.len);
     for (ordered) |rec| {
         const target_key = try protocol.lowerName(aa, rec.data.srv.target);
-        var addrs: std.ArrayList(std.net.Address) = .empty;
+        var addrs: std.ArrayList(std.Io.net.IpAddress) = .empty;
         if (plan.addresses_by_target.get(target_key)) |list| {
             for (list.items) |ip| {
                 try op.check();
@@ -159,9 +159,9 @@ pub fn srvConnect(
 /// Tries connecting to each address in order until one succeeds.
 pub fn connectInOrder(
     comptime Result: type,
-    addresses: []const std.net.Address,
+    addresses: []const std.Io.net.IpAddress,
     ctx: anytype,
-    comptime connector: fn (@TypeOf(ctx), std.net.Address) anyerror!Result,
+    comptime connector: fn (@TypeOf(ctx), std.Io.net.IpAddress) anyerror!Result,
     out_last_error: ?*?anyerror,
 ) srv.Error!Result {
     if (addresses.len == 0) return error.NoRecords;

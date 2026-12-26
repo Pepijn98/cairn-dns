@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const posix = std.posix;
+pub const sockets = @import("socket.zig");
+const posix = sockets;
 
 pub const is_windows = builtin.os.tag == .windows;
 
@@ -8,7 +9,7 @@ pub const is_windows = builtin.os.tag == .windows;
 pub const MulticastInterface = struct {
     name: []const u8,
     index: u32,
-    address: std.net.Address,
+    address: std.Io.net.IpAddress,
 };
 
 pub const IpMreq = extern struct {
@@ -41,13 +42,7 @@ const ipv6_join_group: u32 = switch (builtin.os.tag) {
     else => 12,
 };
 
-pub fn closeSocket(sock: posix.socket_t) void {
-    if (is_windows) {
-        std.os.windows.closesocket(sock) catch {};
-    } else {
-        posix.close(sock);
-    }
-}
+pub const closeSocket = sockets.close;
 
 pub fn setReuseAddr(sock: posix.socket_t) !void {
     const enable: c_int = 1;
@@ -72,7 +67,7 @@ pub fn disableUdpConnReset(sock: posix.socket_t) void {
         const sio_udp_connreset: u32 = 0x9800000C;
         var behavior: u32 = 0;
         var bytes_returned: u32 = 0;
-        _ = std.os.windows.ws2_32.WSAIoctl(
+        _ = @import("winsock.zig").WSAIoctl(
             sock,
             sio_udp_connreset,
             @ptrCast(&behavior),
@@ -86,64 +81,11 @@ pub fn disableUdpConnReset(sock: posix.socket_t) void {
     }
 }
 
-pub fn getSockOpt(sock: posix.socket_t, level: i32, optname: u32, opt: []u8) !void {
-    if (is_windows) {
-        var len: i32 = @intCast(opt.len);
-        if (std.os.windows.ws2_32.getsockopt(sock, level, @intCast(optname), opt.ptr, &len) == std.os.windows.ws2_32.SOCKET_ERROR) {
-            return error.SocketError;
-        }
-        return;
-    }
-    try posix.getsockopt(sock, level, optname, opt);
-}
-
-pub fn recvFrom(
-    sock: posix.socket_t,
-    buf: []u8,
-    flags: u32,
-    src_addr: ?*posix.sockaddr,
-    addr_len: ?*posix.socklen_t,
-) !usize {
-    if (is_windows) {
-        var from_len: i32 = if (addr_len) |l| @intCast(l.*) else 0;
-        const from_len_ptr: ?*i32 = if (addr_len != null) &from_len else null;
-        const rc = std.os.windows.ws2_32.recvfrom(
-            sock,
-            buf.ptr,
-            @intCast(buf.len),
-            @intCast(flags),
-            @ptrCast(src_addr),
-            from_len_ptr,
-        );
-        if (rc == std.os.windows.ws2_32.SOCKET_ERROR) {
-            return switch (std.os.windows.ws2_32.WSAGetLastError()) {
-                .WSAEWOULDBLOCK => error.WouldBlock,
-                .WSAECONNRESET => error.ConnectionResetByPeer,
-                .WSAETIMEDOUT => error.ConnectionTimedOut,
-                .WSAEMSGSIZE => error.MessageTooBig,
-                else => error.NetworkError,
-            };
-        }
-        if (addr_len) |l| l.* = @intCast(from_len);
-        return @intCast(rc);
-    }
-    return posix.recvfrom(sock, buf, flags, src_addr, addr_len);
-}
+pub const getSockOpt = sockets.getsockopt;
+pub const recvFrom = sockets.recvfrom;
 
 pub fn recv(sock: posix.socket_t, buf: []u8, flags: u32) !usize {
-    if (is_windows) {
-        const rc = std.os.windows.ws2_32.recv(sock, buf.ptr, @intCast(buf.len), @intCast(flags));
-        if (rc == std.os.windows.ws2_32.SOCKET_ERROR) {
-            return switch (std.os.windows.ws2_32.WSAGetLastError()) {
-                .WSAEWOULDBLOCK => error.WouldBlock,
-                .WSAECONNRESET => error.ConnectionResetByPeer,
-                .WSAETIMEDOUT => error.ConnectionTimedOut,
-                else => error.NetworkError,
-            };
-        }
-        return @intCast(rc);
-    }
-    return posix.recv(sock, buf, flags);
+    return recvFrom(sock, buf, flags, null);
 }
 
 /// Monotonic time budget shared by the phases of an operation.
@@ -184,10 +126,10 @@ pub fn waitWritable(sock: posix.socket_t, deadline: Deadline) !bool {
     return try posix.poll(&fds, try deadline.pollMs()) != 0;
 }
 
-pub fn connectUntil(sock: posix.socket_t, addr: std.net.Address, deadline: Deadline) !void {
+pub fn connectUntil(sock: posix.socket_t, addr: std.Io.net.IpAddress, deadline: Deadline) !void {
     if (deadline.cancelled()) return error.Cancelled;
     if (deadline.remaining() == 0) return error.Timeout;
-    posix.connect(sock, &addr.any, addr.getOsSockLen()) catch |err| switch (err) {
+    posix.connect(sock, addr) catch |err| switch (err) {
         error.WouldBlock => {
             while (!try waitWritable(sock, deadline)) {}
             if (deadline.cancelled()) return error.Cancelled;
@@ -201,7 +143,7 @@ pub fn connectUntil(sock: posix.socket_t, addr: std.net.Address, deadline: Deadl
 
 /// Requires a nonblocking socket. The caller must retire a stream on a
 /// failed partial write so a later frame cannot be mistaken for its tail.
-pub fn writeUntil(sock: posix.socket_t, data: []const u8, dest: ?std.net.Address, deadline: Deadline, active: *const std.atomic.Value(bool), expected: bool) !void {
+pub fn writeUntil(sock: posix.socket_t, data: []const u8, dest: ?std.Io.net.IpAddress, deadline: Deadline, active: *const std.atomic.Value(bool), expected: bool) !void {
     var sent: usize = 0;
     while (sent < data.len) {
         if (active.load(.acquire) != expected) return error.Cancelled;
@@ -209,7 +151,7 @@ pub fn writeUntil(sock: posix.socket_t, data: []const u8, dest: ?std.net.Address
         if (deadline.remaining() == 0) return error.Timeout;
         // A peer can close an idle TCP connection just before the next write.
         const flags: u32 = if (!is_windows and @hasDecl(posix.MSG, "NOSIGNAL") and dest == null) posix.MSG.NOSIGNAL else 0;
-        const n = posix.sendto(sock, data[sent..], flags, if (dest) |*addr| &addr.any else null, if (dest) |addr| addr.getOsSockLen() else 0) catch |err| switch (err) {
+        const n = posix.sendto(sock, data[sent..], flags, dest) catch |err| switch (err) {
             error.WouldBlock => {
                 _ = try waitWritable(sock, deadline);
                 continue;
@@ -224,7 +166,7 @@ pub fn writeUntil(sock: posix.socket_t, data: []const u8, dest: ?std.net.Address
 pub fn sendAll(sock: posix.socket_t, data: []const u8) !void {
     var sent: usize = 0;
     while (sent < data.len) {
-        const n = try posix.send(sock, data[sent..], 0);
+        const n = try posix.sendto(sock, data[sent..], 0, null);
         if (n == 0) return error.ConnectionClosed;
         sent += n;
     }
@@ -237,12 +179,7 @@ pub fn waitReadable(sock: posix.socket_t, timeout_ms: i32) !bool {
     return (fds[0].revents & (posix.POLL.IN | posix.POLL.ERR | posix.POLL.HUP)) != 0;
 }
 
-pub fn localPort(sock: posix.socket_t) !u16 {
-    var addr: std.net.Address = undefined;
-    var addr_len: posix.socklen_t = @sizeOf(std.net.Address);
-    try posix.getsockname(sock, &addr.any, &addr_len);
-    return addr.getPort();
-}
+pub const localPort = sockets.localPort;
 
 pub fn joinMulticastGroupV4(sock: posix.socket_t, group_addr: [4]u8, iface_addr: [4]u8) !void {
     const mreq = IpMreq{ .imr_multiaddr = group_addr, .imr_interface = iface_addr };
@@ -274,14 +211,14 @@ pub fn getIPv6MulticastIF(sock: posix.socket_t) !u32 {
     return out;
 }
 
-pub fn ipv4Octets(addr: std.net.Address) [4]u8 {
-    return @bitCast(addr.in.sa.addr);
+pub fn ipv4Octets(addr: std.Io.net.IpAddress) [4]u8 {
+    return addr.ip4.bytes;
 }
 
 /// Prefers the first IPv4 address, falling back to the first entry.
-pub fn preferredAddress(addresses: []const std.net.Address) ?std.net.Address {
+pub fn preferredAddress(addresses: []const std.Io.net.IpAddress) ?std.Io.net.IpAddress {
     for (addresses) |addr| {
-        if (addr.any.family == posix.AF.INET) return addr;
+        if (addr == .ip4) return addr;
     }
     return if (addresses.len > 0) addresses[0] else null;
 }
@@ -316,10 +253,10 @@ pub fn formatReverseIpv6(buf: *[72]u8, addr: [16]u8) []const u8 {
 
 /// Parsed nameservers from a POSIX `resolv.conf` file.
 pub const ResolvConf = struct {
-    nameservers: []std.net.Address,
+    nameservers: []std.Io.net.IpAddress,
 
     pub fn parse(allocator: std.mem.Allocator, content: []const u8) !ResolvConf {
-        var list: std.ArrayList(std.net.Address) = .empty;
+        var list: std.ArrayList(std.Io.net.IpAddress) = .empty;
         errdefer list.deinit(allocator);
 
         const prefix = "nameserver";
@@ -334,7 +271,7 @@ pub const ResolvConf = struct {
             if (trimmed.len == after.len or trimmed.len == 0) continue;
 
             const ip_str = std.mem.trimRight(u8, trimmed, " \t");
-            const addr = std.net.Address.parseIp(ip_str, 53) catch return error.UnableToParseConfig;
+            const addr = std.Io.net.IpAddress.parse(ip_str, 53) catch return error.UnableToParseConfig;
             try list.append(allocator, addr);
         }
 

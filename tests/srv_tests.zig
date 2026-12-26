@@ -157,18 +157,18 @@ test "AdditionalPlan matches SRV targets" {
 
 test "connectInOrder behavior" {
     const Ctx = struct {
-        fn okOnTwo(_: *const @This(), addr: std.net.Address) anyerror![]const u8 {
+        fn okOnTwo(_: *const @This(), addr: std.Io.net.IpAddress) anyerror![]const u8 {
             if (addr.getPort() == 1) return error.First;
             return "ok";
         }
-        fn alwaysFail(_: *const @This(), addr: std.net.Address) anyerror![]const u8 {
+        fn alwaysFail(_: *const @This(), addr: std.Io.net.IpAddress) anyerror![]const u8 {
             return if (addr.getPort() == 1) error.First else error.Second;
         }
     };
     const ctx = Ctx{};
-    const addrs = [_]std.net.Address{
-        try std.net.Address.parseIp("127.0.0.1", 1),
-        try std.net.Address.parseIp("127.0.0.1", 2),
+    const addrs = [_]std.Io.net.IpAddress{
+        try std.Io.net.IpAddress.parse("127.0.0.1", 1),
+        try std.Io.net.IpAddress.parse("127.0.0.1", 2),
     };
 
     try testing.expectEqualStrings("ok", try dns.Client.connectInOrder([]const u8, &addrs, &ctx, Ctx.okOnTwo, null));
@@ -287,17 +287,17 @@ test "resolveSrv single dot target returns ServiceUnavailable" {
 test "SRV policy covers additional and looked-up addresses before connecting" {
     const Ctx = struct {
         attempts: usize = 0,
-        fn denyAdditional(_: dns.Name, addr: std.net.Address) bool {
-            return addr.any.family != std.posix.AF.INET or dns.net.ipv4Octets(addr)[0] != 192;
+        fn denyAdditional(_: dns.Name, addr: std.Io.net.IpAddress) bool {
+            return addr != .ip4 or dns.net.ipv4Octets(addr)[0] != 192;
         }
-        fn denyLookup(_: dns.Name, addr: std.net.Address) bool {
-            return addr.any.family != std.posix.AF.INET6;
+        fn denyLookup(_: dns.Name, addr: std.Io.net.IpAddress) bool {
+            return addr != .ip6;
         }
-        fn attempt(self: *@This(), _: std.net.Address) anyerror!void {
+        fn attempt(self: *@This(), _: std.Io.net.IpAddress) anyerror!void {
             self.attempts += 1;
             return error.Refused;
         }
-        fn cancel(_: *@This(), _: std.net.Address, op: dns.client.Operation) anyerror!void {
+        fn cancel(_: *@This(), _: std.Io.net.IpAddress, op: dns.client.Operation) anyerror!void {
             op.client.cancelAll();
             return error.Refused;
         }
@@ -306,7 +306,7 @@ test "SRV policy covers additional and looked-up addresses before connecting" {
     var server = dns.Server.init(testing.allocator, .{ .port = 0, .tcp = false }, dns.Handler.init(&mock, SrvMock.handle));
     defer server.deinit();
     try server.start();
-    const c = try dns.Client.connect(testing.allocator, .{ .server = try std.net.Address.parseIp("127.0.0.1", server.udp_port.?), .srv_policy = .{ .max_targets = 1 } });
+    const c = try dns.Client.connect(testing.allocator, .{ .server = try std.Io.net.IpAddress.parse("127.0.0.1", server.udp_port.?), .srv_policy = .{ .max_targets = 1 } });
     defer c.deinit();
     const name = "_svc._tcp.owner.tld0";
     try testing.expectError(error.ServiceLimit, c.resolveSrv(name));
@@ -336,7 +336,7 @@ test "SRV queries share a single deadline" {
     var server = dns.Server.init(testing.allocator, .{ .port = 0, .tcp = false }, dns.Handler.init(&mock, Delayed.handle));
     defer server.deinit();
     try server.start();
-    const c = try dns.Client.connect(testing.allocator, .{ .server = try std.net.Address.parseIp("127.0.0.1", server.udp_port.?), .default_timeout_ms = 160 });
+    const c = try dns.Client.connect(testing.allocator, .{ .server = try std.Io.net.IpAddress.parse("127.0.0.1", server.udp_port.?), .default_timeout_ms = 160 });
     defer c.deinit();
     try testing.expectError(error.Timeout, c.resolveSrv("_svc._tcp.owner.tld0"));
 }

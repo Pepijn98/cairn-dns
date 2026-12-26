@@ -3,18 +3,18 @@
 const std = @import("std");
 const core = @import("core.zig");
 const net = @import("../net.zig");
-const Socket = std.posix.socket_t;
+const Socket = @import("../socket.zig").socket_t;
 const Stop = std.atomic.Value(bool);
 
 pub const Native = struct {
-    fn create(_: Native, server: std.net.Address) core.Error!Socket {
-        const posix = std.posix;
-        const sock = posix.socket(server.any.family, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, posix.IPPROTO.UDP) catch |err| return core.socketError(err);
+    fn create(_: Native, server: std.Io.net.IpAddress) core.Error!Socket {
+        const posix = @import("../socket.zig");
+        const sock = posix.socket(posix.family(&server), posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, posix.IPPROTO.UDP) catch |err| return core.socketError(err);
         net.disableUdpConnReset(sock);
         return sock;
     }
 
-    fn connect(_: Native, sock: Socket, server: std.net.Address, deadline: net.Deadline) core.Error!void {
+    fn connect(_: Native, sock: Socket, server: std.Io.net.IpAddress, deadline: net.Deadline) core.Error!void {
         net.connectUntil(sock, server, deadline) catch |err| return core.ioError(err);
     }
 
@@ -36,7 +36,7 @@ fn check(stop: *const Stop, deadline: net.Deadline) core.Error!void {
     if (deadline.remaining() == 0) return error.Timeout;
 }
 
-fn attempt(io: anytype, server: std.net.Address, deadline: net.Deadline) core.Error!Socket {
+fn attempt(io: anytype, server: std.Io.net.IpAddress, deadline: net.Deadline) core.Error!Socket {
     const sock = try io.create(server);
     errdefer io.close(sock);
     try io.connect(sock, server, deadline);
@@ -93,7 +93,7 @@ const Fake = struct {
     wait_ns: u64 = 0,
     expire_on_wait: ?net.Deadline = null,
 
-    fn create(self: *Fake, _: std.net.Address) core.Error!Socket {
+    fn create(self: *Fake, _: std.Io.net.IpAddress) core.Error!Socket {
         std.debug.assert(self.live == null);
         self.creates += 1;
         if (self.creation_errors > 0) {
@@ -105,7 +105,7 @@ const Fake = struct {
         return sock;
     }
 
-    fn connect(self: *Fake, sock: Socket, _: std.net.Address, _: net.Deadline) core.Error!void {
+    fn connect(self: *Fake, sock: Socket, _: std.Io.net.IpAddress, _: net.Deadline) core.Error!void {
         std.debug.assert(self.live == sock);
         self.connects += 1;
         if (self.cancel_on_connect) |stop| stop.store(true, .release);
@@ -144,7 +144,7 @@ const Fake = struct {
 
 fn testClient(retries: u8) !*core.Client {
     return core.Client.connect(testing.allocator, .{
-        .server = try std.net.Address.parseIp("127.0.0.1", 53),
+        .server = try std.Io.net.IpAddress.parse("127.0.0.1", 53),
         .udp_socket_retries = retries,
     });
 }

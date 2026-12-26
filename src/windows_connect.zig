@@ -1,13 +1,13 @@
 //! Nonblocking TCP connection establishment on Windows.
 const std = @import("std");
-const posix = std.posix;
-const ws = std.os.windows.ws2_32;
+const posix = @import("socket.zig");
+const ws = @import("winsock.zig");
 const net = @import("net.zig");
 
-pub fn connectUntil(sock: posix.socket_t, addr: std.net.Address, deadline: net.Deadline) !void {
+pub fn connectUntil(sock: posix.socket_t, addr: std.Io.net.IpAddress, deadline: net.Deadline) !void {
     if (deadline.cancelled()) return error.Cancelled;
     if (deadline.remaining() == 0) return error.Timeout;
-    posix.connect(sock, &addr.any, addr.getOsSockLen()) catch |err| switch (err) {
+    posix.connect(sock, addr) catch |err| switch (err) {
         error.WouldBlock => return waitForConnect(sock, deadline, Winsock),
         else => return err,
     };

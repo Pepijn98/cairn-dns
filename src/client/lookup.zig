@@ -68,15 +68,15 @@ fn lookupResponse(self: *Client, host: protocol.Name, kind: protocol.RecordType,
 
 /// Resolves A records for `host` into socket addresses with `port`.
 /// Caller owns the returned slice and frees it with `allocator.free`.
-pub fn lookupA(self: *Client, host: protocol.Name, port: u16) Error![]std.net.Address {
+pub fn lookupA(self: *Client, host: protocol.Name, port: u16) Error![]std.Io.net.IpAddress {
     var resp = try lookup(self, host, .a);
     defer resp.deinit();
 
-    var out: std.ArrayList(std.net.Address) = .empty;
+    var out: std.ArrayList(std.Io.net.IpAddress) = .empty;
     errdefer out.deinit(self.allocator);
     for (resp.value.answers) |rec| {
         if (rec.data == .a) {
-            try out.append(self.allocator, std.net.Address.initIp4(rec.data.a, port));
+            try out.append(self.allocator, std.Io.net.IpAddress{ .ip4 = .{ .bytes = rec.data.a, .port = port } });
         }
     }
     return try out.toOwnedSlice(self.allocator);
@@ -84,15 +84,15 @@ pub fn lookupA(self: *Client, host: protocol.Name, port: u16) Error![]std.net.Ad
 
 /// Resolves AAAA records for `host` into socket addresses with `port`.
 /// Caller owns the returned slice and frees it with `allocator.free`.
-pub fn lookupAaaa(self: *Client, host: protocol.Name, port: u16) Error![]std.net.Address {
+pub fn lookupAaaa(self: *Client, host: protocol.Name, port: u16) Error![]std.Io.net.IpAddress {
     var resp = try lookup(self, host, .aaaa);
     defer resp.deinit();
 
-    var out: std.ArrayList(std.net.Address) = .empty;
+    var out: std.ArrayList(std.Io.net.IpAddress) = .empty;
     errdefer out.deinit(self.allocator);
     for (resp.value.answers) |rec| {
         if (rec.data == .aaaa) {
-            try out.append(self.allocator, std.net.Address.initIp6(rec.data.aaaa, port, 0, 0));
+            try out.append(self.allocator, std.Io.net.IpAddress{ .ip6 = .{ .bytes = rec.data.aaaa, .port = port } });
         }
     }
     return try out.toOwnedSlice(self.allocator);
@@ -139,17 +139,17 @@ pub fn lookupSoa(self: *Client, domain: protocol.Name) Error!protocol.Parsed([]p
 
 /// Requests PTR records for an IPv4 address string (e.g. `"8.8.4.4"`).
 pub fn reverseIpv4(self: *Client, ip: []const u8) Error!protocol.Parsed([]protocol.Name) {
-    const addr = std.net.Ip4Address.parse(ip, 0) catch return error.InvalidIpAddress;
+    const addr = std.Io.net.Ip4Address.parse(ip, 0) catch return error.InvalidIpAddress;
     var buf: [64]u8 = undefined;
-    const domain = net.formatReverseIpv4(&buf, @bitCast(addr.sa.addr));
+    const domain = net.formatReverseIpv4(&buf, addr.bytes);
     return lookupPtr(self, domain);
 }
 
 /// Requests PTR records for an IPv6 address string (standard or compressed).
 pub fn reverseIpv6(self: *Client, ip: []const u8) Error!protocol.Parsed([]protocol.Name) {
-    const addr = std.net.Ip6Address.parse(ip, 0) catch return error.InvalidIpAddress;
+    const addr = std.Io.net.Ip6Address.parse(ip, 0) catch return error.InvalidIpAddress;
     var buf: [72]u8 = undefined;
-    const domain = net.formatReverseIpv6(&buf, addr.sa.addr);
+    const domain = net.formatReverseIpv6(&buf, addr.bytes);
     return lookupPtr(self, domain);
 }
 

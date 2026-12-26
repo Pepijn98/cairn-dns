@@ -42,7 +42,7 @@ fn trial(allocator: std.mem.Allocator, handler: dns.Handler, out: *std.Io.Writer
     defer server.deinit();
     try server.start();
     const client = try dns.Client.connect(allocator, .{
-        .server = try std.net.Address.parseIp("127.0.0.1", server.udp_port.?),
+        .server = try std.Io.net.IpAddress.parse("127.0.0.1", server.udp_port.?),
         .tcp_pool = .{ .enabled = limit != 0, .max_connections = limit },
     });
     defer client.deinit();

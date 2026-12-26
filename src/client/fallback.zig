@@ -1,6 +1,6 @@
 //! TCP retries share the UDP lookup deadline and cancellation generation.
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("../socket.zig");
 const exchange = @import("exchange.zig");
 const reader = @import("reader.zig");
 const core = @import("core.zig");

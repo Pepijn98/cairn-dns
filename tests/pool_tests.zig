@@ -39,7 +39,7 @@ const Resolver = struct {
 
 fn connect(server: *dns.Server, config: dns.TcpPoolConfig, timeout_ms: u64) !*dns.Client {
     return dns.Client.connect(testing.allocator, .{
-        .server = try std.net.Address.parseIp("127.0.0.1", server.udp_port.?),
+        .server = try std.Io.net.IpAddress.parse("127.0.0.1", server.udp_port.?),
         .default_timeout_ms = timeout_ms,
         .tcp_pool = config,
     });
@@ -130,7 +130,7 @@ test "pool validates capacity, prewarms the minimum and expires excess sockets w
     try testing.expectError(error.InvalidPoolConfig, connect(&server, .{ .enabled = true, .max_connections = 0 }, 3000));
     try testing.expectError(error.InvalidPoolConfig, connect(&server, .{ .enabled = true, .max_connections = 1, .min_connections = 2 }, 3000));
     try testing.expectError(error.InvalidPoolConfig, dns.Client.connect(testing.allocator, .{
-        .server = try std.net.Address.parseIp("127.0.0.1", server.tcp_port.?),
+        .server = try std.Io.net.IpAddress.parse("127.0.0.1", server.tcp_port.?),
         .transport = .tcp,
         .tcp_pool = .{ .enabled = true },
     }));
@@ -182,7 +182,7 @@ test "peer close during a reused exchange obeys stale retry limit and counts one
 
 test "failed replacement releases the reserved slot for later lookups" {
     const FailedDial = struct {
-        fn open(_: *dns.Client, _: dns.net.Deadline) dns.client.Error!std.posix.socket_t {
+        fn open(_: *dns.Client, _: dns.net.Deadline) dns.client.Error!dns.net.sockets.socket_t {
             return error.NetworkError;
         }
     };

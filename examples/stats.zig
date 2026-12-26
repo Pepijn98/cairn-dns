@@ -69,7 +69,7 @@ pub fn main() !void {
     }
 
     const client = try dns.Client.connect(allocator, .{
-        .server = try std.net.Address.parseIp("127.0.0.1", server.udp_port.?),
+        .server = try std.Io.net.IpAddress.parse("127.0.0.1", server.udp_port.?),
         .tcp_pool = .{ .enabled = pooled },
     });
     defer client.deinit();
@@ -153,7 +153,7 @@ fn printSummary(allocator: std.mem.Allocator, port: u16, out: *std.Io.Writer, po
     try out.writeAll("Lookup              Queries       QPS   p50 ms   p95 ms   p99 ms   RX B/q   Fallbacks\n");
     for (scenarios) |scenario| {
         const client = try dns.Client.connect(allocator, .{
-            .server = try std.net.Address.parseIp("127.0.0.1", port),
+            .server = try std.Io.net.IpAddress.parse("127.0.0.1", port),
             .transport = scenario.transport,
             .tcp_pool = .{ .enabled = pooled and scenario.transport == .udp },
         });

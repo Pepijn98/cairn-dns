@@ -50,7 +50,7 @@ test "direct TCP connects contribute once per connection and never per query" {
     var monitor = dns.TcpConnectMonitor{};
     for (0..2) |_| {
         const c = try dns.Client.connect(testing.allocator, .{
-            .server = try std.net.Address.parseIp("127.0.0.1", server.tcp_port.?),
+            .server = try std.Io.net.IpAddress.parse("127.0.0.1", server.tcp_port.?),
             .transport = .tcp,
             .tcp_connect_monitor = &monitor,
         });

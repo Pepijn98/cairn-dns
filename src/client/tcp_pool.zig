@@ -5,7 +5,7 @@ const std = @import("std");
 const net = @import("../net.zig");
 const metrics = @import("../stats.zig");
 const client = @import("core.zig");
-const Socket = std.posix.socket_t;
+const Socket = @import("../socket.zig").socket_t;
 const Error = client.Error;
 const Open = *const fn (*client.Client, net.Deadline) Error!Socket;
 

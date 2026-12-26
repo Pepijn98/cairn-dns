@@ -200,7 +200,7 @@ test "a TCP response timeout is a fallback timeout, not a connection timeout" {
     var server = dns.Server.init(testing.allocator, .{ .port = 0 }, dns.Handler.init(&handler, CooperativeHandler.handle));
     defer server.deinit();
     try server.start();
-    const c = try dns.Client.createUdp(testing.allocator, try std.net.Address.parseIp("127.0.0.1", server.udp_port.?), 500, false);
+    const c = try dns.Client.createUdp(testing.allocator, try std.Io.net.IpAddress.parse("127.0.0.1", server.udp_port.?), 500, false);
     defer c.deinit();
     try testing.expectError(error.Timeout, c.lookupA("test.local", 80));
     const stats = c.stats();
