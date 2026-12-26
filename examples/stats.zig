@@ -1,5 +1,5 @@
 //! Run zig build stats, optionally followed by -- --pool, -- --prometheus,
-//! -- --summary, -- --benchmark-pool or -- --stress-udp.
+//! -- --summary, -- --benchmark-pool, -- --stress-udp or -- --measure-stress-udp.
 //! All traffic stays on loopback. Missing names and TCP retries are intentional.
 const rt = dns.net.runtime;
 const std = @import("std");
@@ -29,10 +29,26 @@ const Resolver = struct {
     }
 };
 
-pub fn main() !void {
+// Measure only the stress process, excluding the build runner and compiler.
+fn measureStress(init: std.process.Init) !void {
+    const exe = try std.process.executablePathAlloc(init.io, init.arena.allocator());
+    var child = try std.process.spawn(init.io, .{
+        .argv = &.{ exe, "--stress-udp" },
+        .request_resource_usage_statistics = true,
+    });
+    defer child.kill(init.io);
+    switch (try child.wait(init.io)) {
+        .exited => |code| if (code != 0) return error.StressFailed,
+        else => return error.StressFailed,
+    }
+    const bytes = child.resource_usage_statistics.getMaxRss() orelse return error.PeakMemoryUnavailable;
+    std.debug.print("Stress peak RSS: {d} bytes\n", .{bytes});
+}
+
+pub fn main(init: std.process.Init) !void {
     const allocator = std.heap.smp_allocator;
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--measure-stress-udp")) return measureStress(init);
     var prometheus = false;
     var pooled = false;
     var summary = false;
@@ -56,7 +72,7 @@ pub fn main() !void {
     var resolver = Resolver{};
     const handler = dns.Handler.init(&resolver, Resolver.handle);
     var buffer: [4096]u8 = undefined;
-    var stdout = std.fs.File.stdout().writer(&buffer);
+    var stdout = std.Io.File.stdout().writer(init.io, &buffer);
     const out = &stdout.interface;
     if (stress) return benchmark.stress(allocator, handler, out);
     if (compare) return benchmark.run(allocator, handler, out);
@@ -163,7 +179,7 @@ fn printSummary(allocator: std.mem.Allocator, port: u16, out: *std.Io.Writer, po
         // Time complete lookups, including any TCP retry, without the demo's pauses.
         var samples: [200]u64 = undefined;
         const before = client.stats();
-        var timer = try std.time.Timer.start();
+        var previous = rt.now();
         for (&samples, 1..) |*ns, i| {
             errdefer {
                 std.debug.print("Lookup benchmark failed (scenario={s}, query={d})\n", .{ scenario.label, i });
@@ -179,7 +195,9 @@ fn printSummary(allocator: std.mem.Allocator, port: u16, out: *std.Io.Writer, po
             } else |err| {
                 if (err != error.NameError or scenario.answers != null) return err;
             }
-            ns.* = timer.lap();
+            const end = rt.now();
+            ns.* = rt.elapsed(previous, end);
+            previous = end;
         }
         const now = client.stats();
         const received = now.udp.bytes_received + now.tcp.bytes_received;

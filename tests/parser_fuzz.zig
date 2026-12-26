@@ -129,8 +129,9 @@ test "independent compressed fixture, all prefix lengths and allocation failures
 
 // Interpret fuzz input as the payload of a single wire label. This exercises
 // binary octets independently of the presentation-name encoder.
-fn labelCase(_: void, input: []const u8) !void {
-    try checkLabel(testing.allocator, input);
+fn labelCase(_: void, smith: *testing.Smith) !void {
+    var buf: [63]u8 = undefined;
+    try checkLabel(testing.allocator, buf[0..smith.slice(&buf)]);
 }
 
 fn checkLabel(allocator: std.mem.Allocator, input: []const u8) !void {
@@ -150,5 +151,15 @@ fn checkLabel(allocator: std.mem.Allocator, input: []const u8) !void {
 }
 
 test "fuzz arbitrary DNS label octets with Zig's test runner" {
-    try testing.fuzz({}, labelCase, .{ .corpus = &.{ "", "example", ".", "\\", "a.b", "a\\b", "\x00\xff", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" } });
+    // Smith.slice decodes corpus entries as a little-endian u32 length and payload.
+    const labels = [_][]const u8{ "", "example", ".", "\\", "a.b", "a\\b", "\x00\xff", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" };
+    const corpus = comptime blk: {
+        var entries: [labels.len][]const u8 = undefined;
+        for (labels, &entries) |label, *entry| {
+            const prefix = std.mem.toBytes(std.mem.nativeToLittle(u32, label.len));
+            entry.* = prefix ++ label;
+        }
+        break :blk entries;
+    };
+    try testing.fuzz({}, labelCase, .{ .corpus = &corpus });
 }

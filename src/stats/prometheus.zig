@@ -7,8 +7,8 @@ const Latency = stats.Latency;
 pub fn writePhase(self: *const stats.TcpStats, w: *std.Io.Writer, comptime prefix: []const u8) std.Io.Writer.Error!void {
     const metric = prefix ++ "_completed_total";
     try w.writeAll("# TYPE " ++ metric ++ " counter\n");
-    inline for (std.meta.fields(stats.TcpOutcome)) |field| {
-        try w.print(metric ++ "{{outcome=\"{s}\"}} {d}\n", .{ field.name, @field(self, field.name) });
+    inline for (comptime std.meta.fieldNames(stats.TcpOutcome)) |field| {
+        try w.print(metric ++ "{{outcome=\"{s}\"}} {d}\n", .{ field, @field(self, field) });
     }
     try writeHistogram(w, prefix ++ "_duration_seconds", &self.latency);
 }
@@ -42,16 +42,16 @@ fn writePool(self: *const stats.PoolStats, w: *std.Io.Writer) std.Io.Writer.Erro
 
 pub fn writeSnapshot(self: *const stats.Snapshot, w: *std.Io.Writer) std.Io.Writer.Error!void {
     try w.writeAll("# TYPE dns_client_queries_total counter\n");
-    inline for (std.meta.fields(stats.QueryTypes)) |field| {
-        var upper: [field.name.len]u8 = undefined;
+    inline for (comptime std.meta.fieldNames(stats.QueryTypes)) |field| {
+        var upper: [field.len]u8 = undefined;
         try w.print("dns_client_queries_total{{type=\"{s}\"}} {d}\n", .{
-            std.ascii.upperString(&upper, field.name), @field(self.query_types, field.name),
+            std.ascii.upperString(&upper, field), @field(self.query_types, field),
         });
     }
     try w.writeAll("# TYPE dns_client_completed_total counter\n");
-    inline for (std.meta.fields(stats.Outcomes)) |field| {
+    inline for (comptime std.meta.fieldNames(stats.Outcomes)) |field| {
         try w.print("dns_client_completed_total{{outcome=\"{s}\"}} {d}\n", .{
-            field.name, @field(self.outcomes, field.name),
+            field, @field(self.outcomes, field),
         });
     }
     inline for (.{ "in_flight", "peak_in_flight" }) |name| {
@@ -63,12 +63,12 @@ pub fn writeSnapshot(self: *const stats.Snapshot, w: *std.Io.Writer) std.Io.Writ
     }) |name| {
         try w.print("# TYPE dns_client_" ++ name ++ "_total counter\ndns_client_" ++ name ++ "_total {d}\n", .{@field(self, name)});
     }
-    inline for (std.meta.fields(stats.Traffic)) |field| {
-        const metric = "dns_client_" ++ field.name ++ "_total";
+    inline for (comptime std.meta.fieldNames(stats.Traffic)) |field| {
+        const metric = "dns_client_" ++ field ++ "_total";
         try w.writeAll("# TYPE " ++ metric ++ " counter\n");
-        inline for (std.meta.fields(stats.Transport)) |transport| {
+        inline for (comptime std.meta.fieldNames(stats.Transport)) |transport| {
             try w.print(metric ++ "{{transport=\"{s}\"}} {d}\n", .{
-                transport.name, @field(@field(self, transport.name), field.name),
+                transport, @field(@field(self, transport), field),
             });
         }
     }

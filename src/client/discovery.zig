@@ -145,7 +145,7 @@ pub fn srvConnect(
                 .@"fn" => |f| f,
                 else => @compileError("expected an SRV connector function"),
             };
-            const attempt = if (signature.params.len == 3)
+            const attempt = if (signature.param_types.len == 3)
                 connector(ctx, addr, op)
             else
                 connector(ctx, addr);

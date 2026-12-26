@@ -52,7 +52,7 @@ pub const Reader = struct {
     mode: DecodeMode = .strict,
     // Compression offsets have 14 bits. Track only confirmed starts of
     // labels, root terminators and pointers in previously decoded names.
-    boundaries: std.StaticBitSet(max_compression_offset + 1) = .initEmpty(),
+    boundaries: std.StaticBitSet(max_compression_offset + 1) = .empty,
 
     /// Logical allocation budget per decoded message, excluding allocator overhead.
     allocation_budget: usize = 4 * 1024 * 1024,

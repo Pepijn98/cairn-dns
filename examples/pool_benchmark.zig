@@ -24,7 +24,7 @@ const Worker = struct {
     }
 
     fn measure(self: *Worker, batch: *Batch) !void {
-        var timer = try std.time.Timer.start();
+        var previous = rt.now();
         for (self.samples, 1..) |*ns, i| {
             errdefer self.failed_query = i;
             const large = i % batch.every == 0;
@@ -32,7 +32,9 @@ const Worker = struct {
             const count = addresses.len;
             batch.client.allocator.free(addresses);
             if (count != @as(usize, if (large) 40 else 1)) return error.UnexpectedAnswer;
-            ns.* = timer.lap();
+            const end = rt.now();
+            ns.* = rt.elapsed(previous, end);
+            previous = end;
         }
     }
 };
@@ -62,11 +64,11 @@ fn trial(allocator: std.mem.Allocator, handler: dns.Handler, out: *std.Io.Writer
         started += 1;
     }
     while (batch.ready.load(.acquire) != callers) rt.sleep(std.time.ns_per_ms);
-    var timer = try std.time.Timer.start();
+    const start = rt.now();
     batch.gate.set(rt.io);
     for (threads[0..started]) |t| t.join();
     started = 0;
-    const duration = timer.read();
+    const duration = rt.elapsed(start, rt.now());
     const s = client.stats();
     errdefer reportFailure(s);
     for (workers[0..callers], 1..) |w, index| {
