@@ -28,8 +28,8 @@ jobs:
 
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.15.2
-          cache-key: ReleaseSafe
+          version: 0.17.1
+          cache-key: safe
 
       - name: Record runner hardware
         shell: bash
@@ -56,10 +56,10 @@ jobs:
         run: |
           for round in 1 2 3 4 5; do
             echo "Round $round"
-            zig build stats -Doptimize=ReleaseSafe --summary all -- --summary
-            zig build stats -Doptimize=ReleaseSafe --summary all -- --benchmark-pool
+            zig build stats -Doptimize=safe --summary all -- --summary
+            zig build stats -Doptimize=safe --summary all -- --benchmark-pool
           done
 
       - name: Stress UDP socket setup
         if: inputs.stress
-        run: zig build stats -Doptimize=ReleaseSafe --summary all -- --stress-udp
+        run: zig build stats -Doptimize=safe --summary all -- --measure-stress-udp
