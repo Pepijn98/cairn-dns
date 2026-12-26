@@ -27,7 +27,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_stats = b.addRunArtifact(stats_demo);
-    if (b.args) |args| run_stats.addArgs(args);
+    run_stats.addPassthruArgs();
     b.step("stats", "Show DNS client metrics using a loopback resolver").dependOn(&run_stats.step);
 
     const test_step = b.step("test", "Run all unit and loopback integration tests");

@@ -21,7 +21,7 @@ const Resolver = struct {
         if (dns.protocol.namesEqual(name, "drop.test") and !self.dropped.swap(true, .acq_rel)) {
             // An unencodable response makes the test server close this stream
             // after reading the query. A second connection receives a valid reply.
-            reply.questions = &.{.{ .name = "x" ** 64, .type = .a }};
+            reply.questions = &.{.{ .name = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", .type = .a }};
             return reply;
         }
         if (dns.protocol.namesEqual(name, "fail.test")) return dns.server.errorResponse(q, .server_failure);
@@ -255,7 +255,7 @@ test "two exclusive leases serve six callers without oversubscription" {
     try server.start();
     const c = try connect(&server, .{ .enabled = true, .max_connections = 2 }, 5000);
     defer c.deinit();
-    var workers = [_]Worker{.{}} ** 6;
+    var workers: [6]Worker = @splat(.{});
     {
         var threads: [6]std.Thread = undefined;
         var started: usize = 0;

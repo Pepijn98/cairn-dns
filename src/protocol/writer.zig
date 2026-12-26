@@ -105,8 +105,8 @@ pub const PacketWriter = struct {
 
         for (msg.questions) |q| {
             try self.writeName(q.name);
-            try self.writeInt(u16, @intFromEnum(q.type));
-            try self.writeInt(u16, @intFromEnum(q.class));
+            try self.writeInt(u16, @backingInt(q.type));
+            try self.writeInt(u16, @backingInt(q.class));
         }
 
         for (msg.answers) |rec| try self.writeRecord(rec);
@@ -157,8 +157,8 @@ pub const PacketWriter = struct {
 
     fn writeRecord(self: *PacketWriter, rec: Record) ProtocolError!void {
         try self.writeName(rec.name);
-        try self.writeInt(u16, @intFromEnum(rec.data.recordType()));
-        try self.writeInt(u16, @intFromEnum(rec.class));
+        try self.writeInt(u16, @backingInt(rec.data.recordType()));
+        try self.writeInt(u16, @backingInt(rec.class));
         try self.writeInt(u32, rec.ttl);
 
         const len_offset = self.buffer.items.len;

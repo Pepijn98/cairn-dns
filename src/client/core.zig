@@ -226,7 +226,7 @@ pub const Client = struct {
         const bind_addr = if (family == posix.AF.INET)
             std.net.Address.initIp4(.{ 0, 0, 0, 0 }, 0)
         else
-            std.net.Address.initIp6(.{0} ** 16, 0, 0, 0);
+            std.net.Address.initIp6(@splat(0), 0, 0, 0);
 
         posix.bind(sock, &bind_addr.any, bind_addr.getOsSockLen()) catch return error.SocketError;
         return initWithSocket(allocator, sock, server, .udp, default_timeout_ms, is_multicast, null);

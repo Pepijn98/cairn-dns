@@ -29,8 +29,10 @@ pub fn query(
     opts: QueryOptions,
 ) Error!protocol.Parsed(protocol.Message) {
     const request = meter(self).begin(record_type);
-    errdefer |err| request.fail(err);
-    const result = try queryMessage(self, host, record_type, opts);
+    const result = queryMessage(self, host, record_type, opts) catch |err| {
+        request.fail(err);
+        return err;
+    };
     request.response(result.value.header.options);
     return result;
 }
@@ -64,8 +66,10 @@ pub fn send(
     opts: QueryOptions,
 ) Error!protocol.Parsed(protocol.Message) {
     const request = meter(self).beginMessage(msg);
-    errdefer |err| request.fail(err);
-    const result = try sendParsed(self, msg, opts);
+    const result = sendParsed(self, msg, opts) catch |err| {
+        request.fail(err);
+        return err;
+    };
     request.response(result.value.header.options);
     return result;
 }
@@ -83,8 +87,10 @@ pub fn sendRaw(
     opts: QueryOptions,
 ) Error![]u8 {
     const request = meter(self).beginMessage(msg);
-    errdefer |err| request.fail(err);
-    const result = try exchange(self, msg, opts);
+    const result = exchange(self, msg, opts) catch |err| {
+        request.fail(err);
+        return err;
+    };
     request.raw(result);
     return result;
 }

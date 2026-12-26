@@ -51,7 +51,7 @@ fn exercise(seed: u64) !void {
                 .minimum = 10,
             } },
             8 => .{ .txt = try dns.Txt.encodeBuf(&txt_buf, &.{ text, "v=test" }) },
-            else => .{ .other = .{ .type = @enumFromInt(65280), .data = text } },
+            else => .{ .other = .{ .type = @fromBackingInt(@intCast(65280)), .data = text } },
         },
     };
     const data = [_]dns.Record{rr};
@@ -135,7 +135,7 @@ fn labelCase(_: void, input: []const u8) !void {
 
 fn checkLabel(allocator: std.mem.Allocator, input: []const u8) !void {
     const label = input[0..@min(input.len, 63)];
-    var wire = [_]u8{0} ** 81;
+    var wire: [81]u8 = @splat(0);
     wire[5] = 1;
     wire[12] = @intCast(label.len);
     @memcpy(wire[13..][0..label.len], label);
@@ -150,5 +150,5 @@ fn checkLabel(allocator: std.mem.Allocator, input: []const u8) !void {
 }
 
 test "fuzz arbitrary DNS label octets with Zig's test runner" {
-    try testing.fuzz({}, labelCase, .{ .corpus = &.{ "", "example", ".", "\\", "a.b", "a\\b", "\x00\xff", "x" ** 63 } });
+    try testing.fuzz({}, labelCase, .{ .corpus = &.{ "", "example", ".", "\\", "a.b", "a\\b", "\x00\xff", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" } });
 }

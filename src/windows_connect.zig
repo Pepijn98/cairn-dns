@@ -37,8 +37,8 @@ fn waitForConnect(sock: posix.socket_t, deadline: net.Deadline, api: anytype) !v
             var status: c_int = 0;
             try api.getSockOpt(sock, posix.SOL.SOCKET, posix.SO.ERROR, std.mem.asBytes(&status));
             return switch (status) {
-                @intFromEnum(ws.WinsockError.WSAECONNREFUSED) => error.ConnectionRefused,
-                @intFromEnum(ws.WinsockError.WSAETIMEDOUT) => error.ConnectionTimedOut,
+                @backingInt(ws.WinsockError.WSAECONNREFUSED) => error.ConnectionRefused,
+                @backingInt(ws.WinsockError.WSAETIMEDOUT) => error.ConnectionTimedOut,
                 else => error.NetworkError,
             };
         }
@@ -83,7 +83,7 @@ const TestWinsock = struct {
         self.status_reads += 1;
         try std.testing.expect(sock == socket and level == posix.SOL.SOCKET and opt == posix.SO.ERROR);
         const status: ws.WinsockError = if (self.event == .timed_out) .WSAETIMEDOUT else .WSAECONNREFUSED;
-        std.mem.bytesAsValue(c_int, bytes[0..@sizeOf(c_int)]).* = @intFromEnum(status);
+        std.mem.bytesAsValue(c_int, bytes[0..@sizeOf(c_int)]).* = @backingInt(status);
     }
 };
 

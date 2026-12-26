@@ -19,7 +19,7 @@ const Resolver = struct {
                 .ttl = 60,
                 .data = switch (q.type) {
                     .a => .{ .a = .{ 192, 0, 2, @intCast(i) } },
-                    .aaaa => .{ .aaaa = [_]u8{0} ** 15 ++ [_]u8{1} },
+                    .aaaa => .{ .aaaa = @as([15]u8, @splat(0)) ++ [_]u8{1} },
                     else => return dns.server.errorResponse(request, .not_implemented),
                 },
             };

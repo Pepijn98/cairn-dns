@@ -173,8 +173,8 @@ pub const Reader = struct {
 
     pub fn readQuestion(self: *Reader, arena: Allocator) ProtocolError!Question {
         const name = try self.readName(arena);
-        const rec_type: RecordType = @enumFromInt(try self.readInt(u16));
-        const class: Class = @enumFromInt(try self.readInt(u16));
+        const rec_type: RecordType = @fromBackingInt(@intCast(try self.readInt(u16)));
+        const class: Class = @fromBackingInt(@intCast(try self.readInt(u16)));
         return .{ .name = name, .type = rec_type, .class = class };
     }
 
@@ -190,8 +190,8 @@ pub const Reader = struct {
 
     pub fn readRecord(self: *Reader, arena: Allocator) ProtocolError!Record {
         const name = try self.readName(arena);
-        const rec_type: RecordType = @enumFromInt(try self.readInt(u16));
-        const class: Class = @enumFromInt(try self.readInt(u16));
+        const rec_type: RecordType = @fromBackingInt(@intCast(try self.readInt(u16)));
+        const class: Class = @fromBackingInt(@intCast(try self.readInt(u16)));
         const ttl = try self.readInt(u32);
         const rdlength = try self.readInt(u16);
 

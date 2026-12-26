@@ -348,7 +348,7 @@ pub const Record = struct {
             .srv => |s| try w.print("SRV {d} {d} {d} {s}", .{ s.priority, s.weight, s.port, s.target }),
             .soa => |soa| try w.print("SOA {s} {s} {d}", .{ soa.mname, soa.rname, soa.serial }),
             .txt => try w.writeAll("TXT"),
-            .other => |o| try w.print("TYPE{d} ({d} bytes)", .{ @intFromEnum(o.type), o.data.len }),
+            .other => |o| try w.print("TYPE{d} ({d} bytes)", .{ @backingInt(o.type), o.data.len }),
         }
     }
 };

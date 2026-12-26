@@ -26,8 +26,10 @@ pub fn sendMulticast(
     timeout_ms: u64,
 ) Error!protocol.Parsed([]protocol.Message) {
     const request = meter(self).beginMessage(msg);
-    errdefer |err| request.fail(err);
-    const result = try collectMessages(self, msg, timeout_ms);
+    const result = collectMessages(self, msg, timeout_ms) catch |err| {
+        request.fail(err);
+        return err;
+    };
     request.finish(if (result.value.len == 0) .empty_collection else .ok);
     return result;
 }

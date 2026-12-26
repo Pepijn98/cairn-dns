@@ -74,7 +74,7 @@ test "Message encodeInto/parse round-trip across all record types with compressi
                 .expire = 1209600,
                 .minimum = 300,
             } } },
-            .{ .name = "www.example.com", .ttl = 10, .data = .{ .other = .{ .type = @enumFromInt(99), .data = "abc" } } },
+            .{ .name = "www.example.com", .ttl = 10, .data = .{ .other = .{ .type = @fromBackingInt(@intCast(99)), .data = "abc" } } },
         },
     };
 
@@ -207,7 +207,7 @@ test "maximum length frames round-trip" {
     try testing.expectEqualSlices(u8, payload, result);
 }
 test "impossible section counts are rejected before allocation" {
-    var bytes = [_]u8{0} ** 12;
+    var bytes: [12]u8 = @splat(0);
     for ([_]usize{ 4, 6, 8, 10 }) |i| {
         bytes[i + 1] = 1;
         try testing.expectError(error.TruncatedData, dns.Message.parseArena(testing.failing_allocator, &bytes));
@@ -224,14 +224,16 @@ test "escaped labels preserve boundaries and expanded length" {
     defer parsed.deinit();
     try testing.expectEqualStrings(name, parsed.value.questions[1].name);
     try testing.expect(!dns.protocol.namesEqual(name, "a\\.b.c\\\\d.end"));
-    const prefix = ("a" ** 63 ++ ".") ** 3;
-    const valid = dns.Message{ .questions = &.{.{ .name = prefix ++ "b" ** 61, .type = .a }} };
+    const label = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ ".";
+    const prefix = label ++ label ++ label;
+    const valid = dns.Message{ .questions = &.{.{ .name = prefix ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", .type = .a }} };
     const encoded = try valid.encodeInto(&buf);
     var good = try dns.Message.parse(testing.allocator, encoded);
     defer good.deinit();
-    const bad = dns.Message{ .questions = &.{.{ .name = prefix ++ "b" ** 62, .type = .a }} };
+    const bad = dns.Message{ .questions = &.{.{ .name = prefix ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", .type = .a }} };
     try testing.expectError(error.InvalidLabel, bad.encodeInto(&buf));
-    var over = ([_]u8{63} ++ ([_]u8{97} ** 63)) ** 4 ++ [_]u8{0};
+    const segment = [_]u8{63} ++ @as([63]u8, @splat(97));
+    var over = segment ++ segment ++ segment ++ segment ++ [_]u8{0};
     var reader = dns.protocol.Reader.init(&over);
     try testing.expectError(error.InvalidLabel, reader.readName(testing.failing_allocator));
 }

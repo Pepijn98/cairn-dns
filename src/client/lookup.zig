@@ -18,7 +18,15 @@ fn lookup(self: *Client, host: protocol.Name, kind: protocol.RecordType) Error!p
 
 pub fn lookupUntil(self: *Client, host: protocol.Name, kind: protocol.RecordType, op: Operation) Error!protocol.Parsed(protocol.Message) {
     var request = meter(self).begin(kind);
-    errdefer |err| request.fail(err);
+    const result = lookupResponse(self, host, kind, op, &request) catch |err| {
+        request.fail(err);
+        return err;
+    };
+    request.finish(.ok);
+    return result;
+}
+
+fn lookupResponse(self: *Client, host: protocol.Name, kind: protocol.RecordType, op: Operation, request: *@import("../stats.zig").Request) Error!protocol.Parsed(protocol.Message) {
     try op.check();
     var resp = try exchange.queryMessage(self, host, kind, .{ .operation = op });
     if (resp.value.header.options.tc and self.transport == .udp and !self.is_multicast) {
@@ -55,7 +63,6 @@ pub fn lookupUntil(self: *Client, host: protocol.Name, kind: protocol.RecordType
             try filtered.append(resp.arena.allocator(), rec);
     }
     resp.value.answers = filtered.items;
-    request.finish(.ok);
     return resp;
 }
 

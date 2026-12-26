@@ -181,7 +181,7 @@ pub const Snapshot = struct {
     }
 
     pub fn responsesFor(self: *const Snapshot, code: protocol.Rcode) u64 {
-        return self.rcodes[@intFromEnum(code)];
+        return self.rcodes[@backingInt(code)];
     }
 
     pub fn completed(self: *const Snapshot) u64 {
@@ -270,7 +270,7 @@ pub const Store = struct {
             return;
         }
         const flags = options(packet);
-        self.value.rcodes[@intFromEnum(flags.rcode)] +|= 1;
+        self.value.rcodes[@backingInt(flags.rcode)] +|= 1;
         if (flags.tc) {
             self.value.truncated_responses +|= 1;
             if (transport == .udp) self.value.udp_truncated_responses +|= 1;
