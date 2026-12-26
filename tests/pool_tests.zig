@@ -1,9 +1,10 @@
+const rt = dns.net.runtime;
 const std = @import("std");
 const testing = std.testing;
 const dns = @import("dns");
 
 const Resolver = struct {
-    gate: std.Thread.ResetEvent = .{},
+    gate: std.Io.Event = .unset,
     dropped: std.atomic.Value(bool) = .init(false),
 
     fn handle(self: *Resolver, arena: std.mem.Allocator, q: dns.Message, ctx: dns.RequestContext) !dns.Message {
@@ -16,7 +17,7 @@ const Resolver = struct {
         if (dns.protocol.namesEqual(name, "hold.test")) {
             const deadline = dns.net.Deadline.init(4000);
             while (!self.gate.isSet() and !ctx.cancelled() and deadline.remaining() != 0)
-                std.Thread.sleep(std.time.ns_per_ms);
+                rt.sleep(std.time.ns_per_ms);
         }
         if (dns.protocol.namesEqual(name, "drop.test") and !self.dropped.swap(true, .acq_rel)) {
             // An unencodable response makes the test server close this stream
@@ -145,7 +146,7 @@ test "pool validates capacity, prewarms the minimum and expires excess sockets w
     defer c.deinit();
     try lookup(c, "large.test");
     const deadline = dns.net.Deadline.init(2000);
-    while (c.stats().pool.idle_evictions == 0 and deadline.remaining() > 0) std.Thread.sleep(std.time.ns_per_ms);
+    while (c.stats().pool.idle_evictions == 0 and deadline.remaining() > 0) rt.sleep(std.time.ns_per_ms);
     try testing.expectEqual(1, c.stats().pool.idle_evictions);
     try testing.expectEqual(0, c.stats().pool.idle);
     try lookup(c, "large.test");
@@ -243,7 +244,7 @@ fn waitForPool(c: *dns.Client, active: u64, waiting: u64) !void {
     while (guard.remaining() > 0) {
         const s = c.stats();
         if (s.pool.active == active and s.pool.waiting == waiting and s.tcp.sent >= active) return;
-        std.Thread.sleep(std.time.ns_per_ms);
+        rt.sleep(std.time.ns_per_ms);
     }
     return error.PoolStateTimeout;
 }
@@ -260,7 +261,7 @@ test "two exclusive leases serve six callers without oversubscription" {
         var threads: [6]std.Thread = undefined;
         var started: usize = 0;
         defer {
-            handler.gate.set();
+            handler.gate.set(rt.io);
             for (threads[0..started]) |t| t.join();
         }
         for (&workers) |*w| {
@@ -300,11 +301,11 @@ test "cancel and close unblock both queued and active borrowers" {
             defer a.join();
             const b = try std.Thread.spawn(.{}, Worker.run, .{ &next, c });
             defer b.join();
-            errdefer handler.gate.set();
+            errdefer handler.gate.set(rt.io);
             try waitForPool(c, 1, 1);
             if (close) c.close() else c.cancelAll();
         }
-        handler.gate.set();
+        handler.gate.set(rt.io);
         try testing.expectEqual(error.Cancelled, first.failure.?);
         try testing.expectEqual(error.Cancelled, next.failure.?);
         const s = c.stats();
@@ -355,7 +356,7 @@ test "an idle peer FIN is evicted before reuse and a replacement is opened" {
     defer c.deinit();
     try lookup(c, "large.test");
     const guard = dns.net.Deadline.init(2500);
-    while (server.tcpWorkerCount() != 0 and guard.remaining() > 0) std.Thread.sleep(std.time.ns_per_ms);
+    while (server.tcpWorkerCount() != 0 and guard.remaining() > 0) rt.sleep(std.time.ns_per_ms);
     try testing.expectEqual(0, server.tcpWorkerCount());
     try lookup(c, "large.test");
     const s = c.stats();

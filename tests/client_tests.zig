@@ -1,3 +1,4 @@
+const rt = dns.net.runtime;
 const std = @import("std");
 const testing = std.testing;
 const dns = @import("dns");
@@ -224,7 +225,7 @@ test "Query timeout and cancelAll" {
 
     const Canceller = struct {
         fn run(client: *dns.Client) void {
-            std.Thread.sleep(30 * std.time.ns_per_ms);
+            rt.sleep(30 * std.time.ns_per_ms);
             client.cancelAll();
         }
     };
@@ -296,7 +297,7 @@ test "duplicate explicit ID leaves original request registered" {
             const ready = c.pending_unicast.contains(73);
             c.cache_mutex.unlock();
             if (ready) break;
-            std.Thread.sleep(std.time.ns_per_ms);
+            rt.sleep(std.time.ns_per_ms);
         } else return error.NotRegistered;
         const before = c.stats();
         try testing.expectEqual(1, before.in_flight);
@@ -323,7 +324,7 @@ test "TCP EOF rejects new queries immediately" {
     server.stop();
     for (0..1000) |_| {
         if (c.disconnected.load(.acquire)) break;
-        std.Thread.sleep(std.time.ns_per_ms);
+        rt.sleep(std.time.ns_per_ms);
     } else return error.MissedEof;
     try testing.expectError(error.ConnectionClosed, c.query("test.local", .a, .{ .timeout_ms = 100 }));
 }
@@ -336,18 +337,18 @@ test "TCP timeout includes write queue and does not consume the connection" {
     const c = try dns.Client.connectIp(testing.allocator, "127.0.0.1", server.tcp_port.?, .tcp);
     defer c.deinit();
     const Holder = struct {
-        fn hold(client: *dns.Client, ready: *std.Thread.ResetEvent) void {
+        fn hold(client: *dns.Client, ready: *std.Io.Event) void {
             client.write_mutex.lock();
             defer client.write_mutex.unlock();
-            ready.set();
-            std.Thread.sleep(150 * std.time.ns_per_ms);
+            ready.set(rt.io);
+            rt.sleep(150 * std.time.ns_per_ms);
         }
     };
     {
-        var ready: std.Thread.ResetEvent = .{};
+        var ready: std.Io.Event = .unset;
         const t = try std.Thread.spawn(.{}, Holder.hold, .{ c, &ready });
         defer t.join();
-        ready.wait();
+        ready.waitUncancelable(rt.io);
         try testing.expectError(error.Timeout, c.query("test.local", .a, .{ .timeout_ms = 20 }));
     }
     var resp = try c.query("test.local", .a, .{});

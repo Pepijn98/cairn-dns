@@ -1,5 +1,6 @@
 //! Unicast UDP setup owns each socket until its first and only send.
 //! Keep the write outside the retry loop, even when it reports SystemResources.
+const rt = @import("../runtime.zig");
 const std = @import("std");
 const core = @import("core.zig");
 const net = @import("../net.zig");
@@ -23,7 +24,7 @@ pub const Native = struct {
     }
 
     fn wait(_: Native, ns: u64) void {
-        std.Thread.sleep(ns);
+        rt.sleep(ns);
     }
 
     fn write(_: Native, sock: Socket, bytes: []const u8, deadline: net.Deadline, stop: *const Stop) core.Error!void {
@@ -125,7 +126,7 @@ const Fake = struct {
     fn wait(self: *Fake, ns: u64) void {
         self.wait_ns += ns;
         if (self.expire_on_wait) |deadline| {
-            while (deadline.remaining() != 0) std.Thread.sleep(std.time.ns_per_ms);
+            while (deadline.remaining() != 0) rt.sleep(std.time.ns_per_ms);
         }
         if (self.cancel_on_wait) |epoch| _ = epoch.fetchAdd(1, .acq_rel);
     }

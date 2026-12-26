@@ -1,6 +1,7 @@
 //! Per-resolver pool for typed UDP queries that need a TCP retry.
 //! Only the borrower can read or write a leased socket. A failed exchange
 //! retires that stream, so a late reply can never reach a later borrower.
+const rt = @import("../runtime.zig");
 const std = @import("std");
 const net = @import("../net.zig");
 const metrics = @import("../stats.zig");
@@ -36,9 +37,9 @@ pub const Pool = struct {
     config: Config,
     open: Open,
     entries: []Idle,
-    mutex: std.Thread.Mutex = .{},
-    available: std.Thread.Condition = .{},
-    expiry_changed: std.Thread.Condition = .{},
+    mutex: rt.Mutex = .{},
+    available: rt.Condition = .{},
+    expiry_changed: rt.Condition = .{},
     reaper: ?std.Thread = null,
     closed: bool = false,
     counters: metrics.PoolStats = .{},
@@ -135,11 +136,11 @@ pub const Pool = struct {
     }
 
     pub fn acquire(self: *Pool, op: client.Operation, retry: bool) Error!Lease {
-        const start = std.time.Instant.now() catch unreachable;
+        const start = rt.now();
         self.mutex.lock();
         defer self.mutex.unlock();
         const stats = &self.counters;
-        defer stats.acquisition.observe(metrics.elapsed(start, std.time.Instant.now() catch unreachable));
+        defer stats.acquisition.observe(metrics.elapsed(start, rt.now()));
         var exhausted = false;
         var reconnect = retry;
         while (true) {

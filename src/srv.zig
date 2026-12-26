@@ -1,3 +1,4 @@
+const rt = @import("runtime.zig");
 const std = @import("std");
 const protocol = @import("protocol.zig");
 
@@ -51,14 +52,14 @@ pub const Resolved = struct {
 };
 
 /// Orders SRV records per RFC 2782 Section 3 (ascending priority, weighted random within each group).
-/// When `rng` is `null`, `std.crypto.random` is used.
+/// When `rng` is `null`, `rt.random` is used.
 pub fn order(
     allocator: Allocator,
     records: []const protocol.Record,
     rng: ?std.Random,
 ) Allocator.Error![]protocol.Record {
     if (records.len == 0) return &.{};
-    const random = rng orelse std.crypto.random;
+    const random = rng orelse rt.random;
 
     var by_priority: std.AutoHashMapUnmanaged(u16, std.ArrayList(protocol.Record)) = .empty;
     defer {

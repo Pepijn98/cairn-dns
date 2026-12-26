@@ -1,3 +1,4 @@
+const rt = @import("runtime.zig");
 const std = @import("std");
 const prometheus = @import("stats/prometheus.zig");
 const protocol = @import("protocol.zig");
@@ -55,9 +56,9 @@ pub const TcpSample = struct {
     outcome: TcpOutcome,
     ns: u64,
 
-    pub fn connection(start: std.time.Instant, err: ?anyerror) TcpSample {
+    pub fn connection(start: std.Io.Timestamp, err: ?anyerror) TcpSample {
         return .{
-            .ns = elapsed(start, std.time.Instant.now() catch unreachable),
+            .ns = elapsed(start, rt.now()),
             .outcome = if (err) |e| switch (e) {
                 error.Timeout => .timeout,
                 error.Cancelled => .cancelled,
@@ -94,7 +95,7 @@ pub const TcpStats = struct {
 /// Optional shared totals for direct connects, including attempts that
 /// return an error before a Client exists. Never retained by a Client.
 pub const TcpConnectMonitor = struct {
-    mutex: std.Thread.Mutex = .{},
+    mutex: rt.Mutex = .{},
     value: TcpStats = .{},
 
     pub fn record(self: *TcpConnectMonitor, sample: TcpSample) void {
@@ -215,18 +216,18 @@ pub const Snapshot = struct {
 // Only counters are protected by this mutex. Never perform network I/O,
 // allocate, format output or acquire client locks while holding it.
 pub const Store = struct {
-    mutex: std.Thread.Mutex = .{},
-    origin: std.time.Instant,
+    mutex: rt.Mutex = .{},
+    origin: std.Io.Timestamp,
     value: Snapshot = .{},
 
     pub fn init() Store {
-        return .{ .origin = std.time.Instant.now() catch unreachable };
+        return .{ .origin = rt.now() };
     }
 
     pub fn snapshot(self: *Store) Snapshot {
         self.mutex.lock();
         defer self.mutex.unlock();
-        const now = std.time.Instant.now() catch unreachable;
+        const now = rt.now();
         self.value.elapsed_ns = @max(self.value.elapsed_ns, elapsed(self.origin, now));
         return self.value;
     }
@@ -238,7 +239,7 @@ pub const Store = struct {
         self.value.in_flight += 1;
         self.value.peak_in_flight = @max(self.value.peak_in_flight, self.value.in_flight);
         self.value.query_types.increment(kind);
-        return .{ .store = self, .start = std.time.Instant.now() catch unreachable };
+        return .{ .store = self, .start = rt.now() };
     }
 
     pub fn beginMessage(self: *Store, msg: protocol.Message) Request {
@@ -306,8 +307,8 @@ pub const Store = struct {
     }
 };
 
-pub fn elapsed(start: std.time.Instant, end: std.time.Instant) u64 {
-    return if (end.order(start) == .lt) 0 else end.since(start);
+pub fn elapsed(start: std.Io.Timestamp, end: std.Io.Timestamp) u64 {
+    return rt.elapsed(start, end);
 }
 
 fn options(packet: []const u8) protocol.Options {
@@ -318,18 +319,18 @@ const Outcome = std.meta.FieldEnum(Outcomes);
 
 pub const Request = struct {
     store: *Store,
-    start: std.time.Instant,
-    fallback_start: ?std.time.Instant = null,
+    start: std.Io.Timestamp,
+    fallback_start: ?std.Io.Timestamp = null,
 
     pub fn startFallback(self: *Request) void {
         self.store.mutex.lock();
         defer self.store.mutex.unlock();
         self.store.value.tcp_fallbacks +|= 1;
-        self.fallback_start = std.time.Instant.now() catch unreachable;
+        self.fallback_start = rt.now();
     }
 
     pub fn finish(self: Request, outcome: Outcome) void {
-        const end = std.time.Instant.now() catch unreachable;
+        const end = rt.now();
         const ns = elapsed(self.start, end);
         self.store.mutex.lock();
         defer self.store.mutex.unlock();

@@ -1,4 +1,5 @@
 //! Public DNS client API.
+const rt = @import("runtime.zig");
 const core = @import("client/core.zig");
 
 pub const TcpPoolConfig = core.TcpPoolConfig;
@@ -36,7 +37,7 @@ fn expectConnectOutcome(socket_error: anyerror, failed: u64, timeout: u64) !void
     const metrics = @import("stats.zig");
     const expect = std.testing.expectEqual;
     const err = core.ioError(socket_error);
-    const sample = metrics.TcpSample.connection(try std.time.Instant.now(), err);
+    const sample = metrics.TcpSample.connection(rt.now(), err);
     var direct = metrics.TcpConnectMonitor{};
     direct.record(sample);
 

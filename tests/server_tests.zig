@@ -1,3 +1,4 @@
+const rt = dns.net.runtime;
 const std = @import("std");
 const testing = std.testing;
 const dns = @import("dns");
@@ -42,7 +43,7 @@ fn waitForWorkers(server: *dns.Server, n: usize) !void {
     const deadline = dns.net.Deadline.init(2000);
     while (server.tcpWorkerCount() != n) {
         if (deadline.remaining() == 0) return error.WorkerCountTimeout;
-        std.Thread.sleep(std.time.ns_per_ms);
+        rt.sleep(std.time.ns_per_ms);
     }
 }
 fn connectPeer(addr: std.Io.net.IpAddress) !dns.net.sockets.socket_t {
@@ -137,7 +138,7 @@ test "UDP rate window admits one request then drops excess work" {
     var first = try c.query("test.local", .a, .{ .timeout_ms = 500 });
     defer first.deinit();
     try testing.expectError(error.Timeout, c.query("test.local", .a, .{ .timeout_ms = 100 }));
-    std.Thread.sleep(std.time.ns_per_s);
+    rt.sleep(std.time.ns_per_s);
     var next = try c.query("test.local", .a, .{ .timeout_ms = 500 });
     defer next.deinit();
 }
@@ -150,7 +151,7 @@ test "shutdown signals cooperative UDP handlers" {
     const c = try dns.Client.connectIp(testing.allocator, "127.0.0.1", server.udp_port.?, .udp);
     defer c.deinit();
     try testing.expectError(error.Timeout, c.query("test.local", .a, .{ .timeout_ms = 100 }));
-    try handler.entered.timedWait(std.time.ns_per_s);
+    try handler.entered.waitTimeout(rt.io, rt.timeout(std.time.ns_per_s));
     server.stop();
     try testing.expect(handler.stopped.load(.acquire));
 }

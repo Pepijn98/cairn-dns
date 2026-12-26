@@ -1,4 +1,5 @@
 //! Request registration, wire exchanges and serialized writes.
+const rt = @import("../runtime.zig");
 const std = @import("std");
 const udp_setup = @import("udp_setup.zig");
 const core = @import("core.zig");
@@ -15,8 +16,8 @@ const reader = @import("reader.zig");
 pub const PendingQuery = struct {
     request: protocol.Message,
     stop_write: std.atomic.Value(bool) = .init(false),
-    mutex: std.Thread.Mutex = .{},
-    cond: std.Thread.Condition = .{},
+    mutex: rt.Mutex = .{},
+    cond: rt.Condition = .{},
     done: bool = false,
     result: ?(Error![]u8) = null,
 };
@@ -49,7 +50,7 @@ pub fn queryMessage(self: *Client, host: protocol.Name, record_type: protocol.Re
         .questions = &q,
     };
     for (0..64) |_| {
-        msg.header.id = std.crypto.random.int(u16);
+        msg.header.id = rt.random.int(u16);
         if (self.is_multicast and msg.header.id == 0) continue;
         return sendParsed(self, msg, opts) catch |err| switch (err) {
             error.TransactionInUse => continue,
@@ -189,7 +190,7 @@ pub fn writeEncoded(self: *Client, encoded: []const u8, deadline: net.Deadline, 
         if (self.closed.load(.acquire)) return error.Cancelled;
         const left = deadline.remaining();
         if (left == 0) return error.Timeout;
-        std.Thread.sleep(@min(left, std.time.ns_per_ms));
+        rt.sleep(@min(left, std.time.ns_per_ms));
     }
     defer self.write_mutex.unlock();
     if (self.closed.load(.acquire)) return error.Cancelled;

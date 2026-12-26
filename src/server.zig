@@ -1,3 +1,4 @@
+const rt = @import("runtime.zig");
 const std = @import("std");
 const posix = @import("socket.zig");
 const protocol = @import("protocol.zig");
@@ -133,7 +134,7 @@ pub const Server = struct {
                     // exclusion larger than our retry budget. Sample the
                     // dynamic port range independently after the first bind.
                     if (net.is_windows) {
-                        addr.setPort(std.crypto.random.intRangeAtMost(u16, 49152, 65535));
+                        addr.setPort(rt.random.intRangeAtMost(u16, 49152, 65535));
                     }
                     continue;
                 },

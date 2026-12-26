@@ -1,3 +1,4 @@
+const rt = dns.net.runtime;
 const std = @import("std");
 const testing = std.testing;
 const dns = @import("dns");
@@ -328,7 +329,7 @@ test "SRV queries share a single deadline" {
     const Delayed = struct {
         mock: SrvMock = .{},
         fn handle(self: *@This(), a: std.mem.Allocator, q: dns.Message, ctx: dns.RequestContext) anyerror!dns.Message {
-            std.Thread.sleep(70 * std.time.ns_per_ms);
+            rt.sleep(70 * std.time.ns_per_ms);
             return self.mock.handle(a, q, ctx);
         }
     };

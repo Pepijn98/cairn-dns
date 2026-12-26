@@ -1,4 +1,5 @@
 //! Multicast collection, response matching and memory accounting.
+const rt = @import("../runtime.zig");
 const std = @import("std");
 const exchange = @import("exchange.zig");
 const core = @import("core.zig");
@@ -13,8 +14,8 @@ pub const PendingMulticast = struct {
     charged: usize = 0,
     request: protocol.Message,
     stop_write: std.atomic.Value(bool) = .init(false),
-    mutex: std.Thread.Mutex = .{},
-    cond: std.Thread.Condition = .{},
+    mutex: rt.Mutex = .{},
+    cond: rt.Condition = .{},
     cancelled: bool = false,
     responses: std.ArrayList([]u8) = .empty,
 };

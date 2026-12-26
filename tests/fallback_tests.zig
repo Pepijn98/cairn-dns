@@ -1,3 +1,4 @@
+const rt = dns.net.runtime;
 const std = @import("std");
 const testing = std.testing;
 const dns = @import("dns");
@@ -78,7 +79,7 @@ test "a refused fallback counts against both TCP phases without a TCP send" {
     // Sample both transports together because Windows can exclude different
     // port ranges for UDP and TCP. Only retry fixture setup.
     for (0..32) |_| {
-        server.config.port = std.crypto.random.intRangeAtMost(u16, 49152, 65535);
+        server.config.port = rt.random.intRangeAtMost(u16, 49152, 65535);
         const refused = RefusedTcp.init(server.config.port) catch |err| switch (err) {
             error.AddressInUse, error.AccessDenied => continue,
             else => return err,
@@ -148,8 +149,8 @@ test "UDP truncation excludes ignored packets and truncated TCP replies" {
 
 test "cancelAll propagates into an active TCP fallback and stop joins cooperative handler" {
     const Worker = struct {
-        fn run(client: *dns.Client, done: *std.Thread.ResetEvent, cancelled: *bool) void {
-            defer done.set();
+        fn run(client: *dns.Client, done: *std.Io.Event, cancelled: *bool) void {
+            defer done.set(rt.io);
             const addresses = client.lookupA("test.local", 80) catch |err| {
                 cancelled.* = err == error.Cancelled;
                 return;
@@ -163,18 +164,18 @@ test "cancelAll propagates into an active TCP fallback and stop joins cooperativ
     try server.start();
     const c = try dns.Client.connectIp(testing.allocator, "127.0.0.1", server.udp_port.?, .udp);
     defer c.deinit();
-    var done: std.Thread.ResetEvent = .{};
+    var done: std.Io.Event = .unset;
     var cancelled = false;
     const t = try std.Thread.spawn(.{}, Worker.run, .{ c, &done, &cancelled });
     defer t.join();
-    try handler.entered.timedWait(2 * std.time.ns_per_s);
+    try handler.entered.waitTimeout(rt.io, rt.timeout(2 * std.time.ns_per_s));
     const during = c.stats();
     try testing.expectEqual(1, during.in_flight);
     try testing.expectEqual(1, during.tcp_connect.ok);
     try testing.expectEqual(1, during.tcp_fallbacks);
     try testing.expectEqual(0, during.tcp_fallback.completed());
     c.cancelAll();
-    try done.timedWait(std.time.ns_per_s);
+    try done.waitTimeout(rt.io, rt.timeout(std.time.ns_per_s));
     try testing.expect(cancelled);
     const stats = c.stats();
     try testing.expectEqual(1, stats.queries);

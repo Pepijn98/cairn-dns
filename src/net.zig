@@ -1,5 +1,7 @@
+const rt = runtime;
 const std = @import("std");
 const builtin = @import("builtin");
+pub const runtime = @import("runtime.zig");
 pub const sockets = @import("socket.zig");
 const posix = sockets;
 
@@ -90,7 +92,7 @@ pub fn recv(sock: posix.socket_t, buf: []u8, flags: u32) !usize {
 
 /// Monotonic time budget shared by the phases of an operation.
 pub const Deadline = struct {
-    start: std.time.Instant,
+    start: std.Io.Timestamp,
     ns: u64,
     /// Borrowed for the duration of a synchronous operation.
     generation: ?*const std.atomic.Value(u64) = null,
@@ -102,12 +104,12 @@ pub const Deadline = struct {
     }
 
     pub fn init(ms: u64) Deadline {
-        return .{ .start = std.time.Instant.now() catch unreachable, .ns = ms *| std.time.ns_per_ms };
+        return .{ .start = rt.now(), .ns = ms *| std.time.ns_per_ms };
     }
     pub fn remaining(self: Deadline) u64 {
-        const now = std.time.Instant.now() catch unreachable;
-        if (now.order(self.start) == .lt) return 0;
-        return self.ns -| now.since(self.start);
+        const now = rt.now();
+        if (now.nanoseconds < self.start.nanoseconds) return 0;
+        return self.ns -| rt.elapsed(self.start, now);
     }
     pub fn milliseconds(self: Deadline) u64 {
         const left = self.remaining();
@@ -262,15 +264,15 @@ pub const ResolvConf = struct {
         const prefix = "nameserver";
         var lines = std.mem.splitScalar(u8, content, '\n');
         while (lines.next()) |raw_line| {
-            const line = std.mem.trimRight(u8, raw_line, "\r");
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
             if (!std.mem.startsWith(u8, line, prefix)) continue;
 
             const after = line[prefix.len..];
-            const trimmed = std.mem.trimLeft(u8, after, " \t");
+            const trimmed = std.mem.trimStart(u8, after, " \t");
             // Require at least one separator character after "nameserver".
             if (trimmed.len == after.len or trimmed.len == 0) continue;
 
-            const ip_str = std.mem.trimRight(u8, trimmed, " \t");
+            const ip_str = std.mem.trimEnd(u8, trimmed, " \t");
             const addr = std.Io.net.IpAddress.parse(ip_str, 53) catch return error.UnableToParseConfig;
             try list.append(allocator, addr);
         }
@@ -279,9 +281,7 @@ pub const ResolvConf = struct {
     }
 
     pub fn readSystem(allocator: std.mem.Allocator) !ResolvConf {
-        const file = std.fs.openFileAbsolute("/etc/resolv.conf", .{}) catch return error.UnableToParseConfig;
-        defer file.close();
-        const content = file.readToEndAlloc(allocator, 1024 * 1024) catch return error.UnableToParseConfig;
+        const content = std.Io.Dir.cwd().readFileAlloc(rt.io, "/etc/resolv.conf", allocator, .limited(1024 * 1024)) catch return error.UnableToParseConfig;
         defer allocator.free(content);
         return parse(allocator, content);
     }

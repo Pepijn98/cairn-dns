@@ -1,6 +1,7 @@
 //! Run zig build stats, optionally followed by -- --pool, -- --prometheus,
 //! -- --summary, -- --benchmark-pool or -- --stress-udp.
 //! All traffic stays on loopback. Missing names and TCP retries are intentional.
+const rt = dns.net.runtime;
 const std = @import("std");
 const dns = @import("dns");
 const benchmark = @import("pool_benchmark.zig");
@@ -88,7 +89,7 @@ pub fn main() !void {
                 1, 2, 3 => allocator.free(try client.lookupAaaa("demo.test", 80)),
                 else => allocator.free(try client.lookupA(if (i == 9) "large.test" else "demo.test", 80)),
             }
-            if (!prometheus) std.Thread.sleep((10 + batch * 5) * std.time.ns_per_ms);
+            if (!prometheus) rt.sleep((10 + batch * 5) * std.time.ns_per_ms);
         }
         if (!prometheus) {
             const now = client.stats();

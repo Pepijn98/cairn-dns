@@ -1,4 +1,5 @@
 //! Serial and concurrent loopback comparisons, including the first connection.
+const rt = dns.net.runtime;
 const std = @import("std");
 const dns = @import("dns");
 
@@ -6,7 +7,7 @@ const Batch = struct {
     client: *dns.Client,
     every: usize,
     ready: std.atomic.Value(usize) = .init(0),
-    gate: std.Thread.ResetEvent = .{},
+    gate: std.Io.Event = .unset,
 };
 
 const Worker = struct {
@@ -16,7 +17,7 @@ const Worker = struct {
 
     fn run(self: *Worker, batch: *Batch) void {
         _ = batch.ready.fetchAdd(1, .release);
-        batch.gate.wait();
+        batch.gate.waitUncancelable(rt.io);
         self.measure(batch) catch |err| {
             self.failure = err;
         };
@@ -51,7 +52,7 @@ fn trial(allocator: std.mem.Allocator, handler: dns.Handler, out: *std.Io.Writer
     var threads: [4]std.Thread = undefined;
     var started: usize = 0;
     errdefer {
-        batch.gate.set();
+        batch.gate.set(rt.io);
         for (threads[0..started]) |t| t.join();
     }
     const size = samples.len / callers;
@@ -60,9 +61,9 @@ fn trial(allocator: std.mem.Allocator, handler: dns.Handler, out: *std.Io.Writer
         threads[i] = try std.Thread.spawn(.{}, Worker.run, .{ worker, &batch });
         started += 1;
     }
-    while (batch.ready.load(.acquire) != callers) std.Thread.sleep(std.time.ns_per_ms);
+    while (batch.ready.load(.acquire) != callers) rt.sleep(std.time.ns_per_ms);
     var timer = try std.time.Timer.start();
-    batch.gate.set();
+    batch.gate.set(rt.io);
     for (threads[0..started]) |t| t.join();
     started = 0;
     const duration = timer.read();

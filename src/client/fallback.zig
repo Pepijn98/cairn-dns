@@ -1,4 +1,5 @@
 //! TCP retries share the UDP lookup deadline and cancellation generation.
+const rt = @import("../runtime.zig");
 const std = @import("std");
 const posix = @import("../socket.zig");
 const exchange = @import("exchange.zig");
@@ -50,7 +51,7 @@ fn pooledFallback(self: *Client, pool: *pool_mod.Pool, host: protocol.Name, kind
 fn exchangePooled(self: *Client, sock: posix.socket_t, host: protocol.Name, kind: protocol.RecordType, op: Operation) Error!protocol.Parsed(protocol.Message) {
     try op.check();
     const msg = protocol.Message{
-        .header = .{ .id = std.crypto.random.int(u16), .options = .{ .rd = true } },
+        .header = .{ .id = rt.random.int(u16), .options = .{ .rd = true } },
         .questions = &.{.{ .name = host, .type = kind }},
     };
     var buf: [65535]u8 = undefined;

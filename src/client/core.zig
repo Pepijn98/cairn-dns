@@ -1,4 +1,5 @@
 //! Client state, construction, shutdown and the public method set.
+const rt = @import("../runtime.zig");
 const reader = @import("reader.zig");
 const exchange = @import("exchange.zig");
 const typed = @import("lookup.zig");
@@ -105,11 +106,11 @@ pub const Client = struct {
 
     closed: std.atomic.Value(bool) = .init(false),
     disconnected: std.atomic.Value(bool) = .init(false),
-    close_mutex: std.Thread.Mutex = .{},
+    close_mutex: rt.Mutex = .{},
     socket_closed: bool = false,
 
-    write_mutex: std.Thread.Mutex = .{},
-    cache_mutex: std.Thread.Mutex = .{},
+    write_mutex: rt.Mutex = .{},
+    cache_mutex: rt.Mutex = .{},
     pending_unicast: std.AutoHashMapUnmanaged(u16, *exchange.PendingQuery) = .empty,
     multicast_limits: MulticastLimits = .{},
     multicast_bytes: usize = 0,
@@ -149,7 +150,7 @@ pub const Client = struct {
     }
 
     fn openPooledTcp(self: *Client, deadline: net.Deadline) Error!posix.socket_t {
-        const start = std.time.Instant.now() catch unreachable;
+        const start = rt.now();
         const result = openTcp(self.server, deadline);
         meter(self).recordConnect(metrics.TcpSample.connection(start, if (result) |_| null else |err| err));
         return result;
@@ -159,7 +160,7 @@ pub const Client = struct {
         const client = try switch (config.transport) {
             .udp => createUdp(allocator, config.server, config.default_timeout_ms, false),
             .tcp => blk: {
-                const start = std.time.Instant.now() catch unreachable;
+                const start = rt.now();
                 const result = openTcp(config.server, deadline);
                 const sample = metrics.TcpSample.connection(start, if (result) |_| null else |err| err);
                 if (config.tcp_connect_monitor) |monitor| monitor.record(sample);

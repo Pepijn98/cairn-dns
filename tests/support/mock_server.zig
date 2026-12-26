@@ -1,3 +1,4 @@
+const rt = dns.net.runtime;
 const std = @import("std");
 const dns = @import("dns");
 
@@ -9,7 +10,7 @@ pub const MockServer = struct {
         switch (self.mode) {
             .fail => return error.DelegateBoom,
             .silent => {
-                std.Thread.sleep(200 * std.time.ns_per_ms);
+                rt.sleep(200 * std.time.ns_per_ms);
                 return error.Timeout;
             },
             .large => {
@@ -118,16 +119,16 @@ pub const MockServer = struct {
 };
 
 pub const CooperativeHandler = struct {
-    entered: std.Thread.ResetEvent = .{},
+    entered: std.Io.Event = .unset,
     stopped: std.atomic.Value(bool) = .init(false),
     fallback: bool,
     pub fn handle(self: *CooperativeHandler, _: std.mem.Allocator, q: dns.Message, ctx: dns.RequestContext) anyerror!dns.Message {
         if (self.fallback and ctx.transport == .udp) {
             return .{ .header = .{ .id = q.header.id, .options = .{ .qr = true, .tc = true } }, .questions = q.questions };
         }
-        self.entered.set();
+        self.entered.set(rt.io);
         const guard = dns.net.Deadline.init(2500);
-        while (!ctx.cancelled() and guard.remaining() > 0) std.Thread.sleep(std.time.ns_per_ms);
+        while (!ctx.cancelled() and guard.remaining() > 0) rt.sleep(std.time.ns_per_ms);
         self.stopped.store(ctx.cancelled(), .release);
         return error.Cancelled;
     }
