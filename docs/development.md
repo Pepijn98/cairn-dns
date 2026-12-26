@@ -4,8 +4,18 @@
 
 ## Build & Test
 
+To test all three platforms, open [Cross-platform tests](https://github.com/Pepijn98/DNSClient/actions/workflows/tests.yml)
+on GitHub, choose **Run workflow** and select a branch. The workflow
+also runs when its definition changes on `main`. It checks formatting, builds
+the library and runs the full suite with Zig 0.15.2 in Debug and ReleaseSafe
+on Windows, Ubuntu and macOS. Each job reports its result independently.
+
+To run the same checks locally, use Zig 0.15.2 from the repository root.
+
 ```sh
+zig fmt --check build.zig build.zig.zon src tests examples
 zig build
+zig build -Doptimize=ReleaseSafe
 zig build test --summary all
 zig build test -Doptimize=ReleaseSafe --summary all
 ```
