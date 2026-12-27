@@ -72,9 +72,9 @@ using those names as the implementation moves between files.
 | Area | Where to start |
 | --- | --- |
 | [Client API](../src/client.zig) | [Core](../src/client/core.zig) owns client state, connection setup, cancellation and shutdown. |
-| Query I/O | [Exchange](../src/client/exchange.zig) registers queries and receives unicast UDP replies. [UDP setup](../src/client/udp_setup.zig) handles socket retries and the first send. The [reader](../src/client/reader.zig) dispatches TCP and multicast replies and wakes pending callers. |
+| Query I/O | [Exchange](../src/client/exchange.zig) registers queries and receives unicast UDP replies. [UDP setup](../src/client/udp_setup.zig) handles socket retries and the first send. The [reader](../src/client/reader.zig) dispatches direct TCP and multicast replies and wakes pending callers. |
 | Resolution | [Typed lookups](../src/client/lookup.zig) check DNS status and follow CNAMEs. [Discovery](../src/client/discovery.zig) uses [SRV ordering](../src/srv.zig) and enforces the service policy across follow-up lookups. |
-| TCP fallback | [Fallback](../src/client/fallback.zig) retries a truncated UDP reply within the original deadline. The optional [pool](../src/client/tcp_pool.zig) manages exclusive leases and idle expiry. |
+| TCP fallback | [Fallback](../src/client/fallback.zig) retries a truncated UDP reply on the calling thread within the original deadline. The caller owns a fresh socket or an exclusive lease from the optional [pool](../src/client/tcp_pool.zig). |
 | Multicast | [MulticastClient](../src/multicast.zig) selects the interface and sends mDNS queries. [Collection](../src/client/multicast.zig) matches, deduplicates and limits responses. |
 | [Protocol API](../src/protocol.zig) | [Type definitions](../src/protocol/types.zig) cover headers, names, records and TXT data. The [reader](../src/protocol/reader.zig) validates wire data and bounds allocation. The [writer](../src/protocol/writer.zig) compresses names. [Framing](../src/protocol/frame.zig) handles TCP length prefixes. |
 | Monitoring | [Client statistics](../src/stats.zig) track outcomes and [latency histograms](../src/stats/latency.zig). The [Prometheus exporter](../src/stats/prometheus.zig) serializes snapshots. |

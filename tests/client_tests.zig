@@ -3,6 +3,7 @@ const std = @import("std");
 const testing = std.testing;
 const dns = @import("dns");
 const MockServer = @import("support/mock_server.zig").MockServer;
+const CooperativeHandler = @import("support/mock_server.zig").CooperativeHandler;
 
 test "Simple NXDOMAIN query over UDP" {
     const allocator = testing.allocator;
@@ -240,6 +241,46 @@ test "Query timeout and cancelAll" {
     try testing.expectEqual(0, stats.in_flight);
     try testing.expectEqual(0, stats.responsesFor(.no_error));
     try testing.expect(stats.latency.max_ns > 0);
+}
+
+test "direct TCP observes external cancellation without a local wakeup" {
+    const Worker = struct {
+        generation: std.atomic.Value(u64) = .init(0),
+        done: std.Io.Event = .unset,
+        cancelled: bool = false,
+
+        fn run(self: *@This(), client: *dns.Client) void {
+            defer self.done.set(rt.io);
+            var deadline = dns.net.Deadline.init(5_000);
+            deadline.generation = &self.generation;
+            var reply = client.query("external.test", .a, .{
+                .operation = .{ .client = client, .deadline = deadline },
+            }) catch |err| {
+                self.cancelled = err == error.Cancelled;
+                return;
+            };
+            reply.deinit();
+        }
+    };
+    var handler = CooperativeHandler{ .fallback = false };
+    var server = dns.Server.init(testing.allocator, .{ .port = 0, .udp = false }, dns.Handler.init(&handler, CooperativeHandler.handle));
+    defer server.deinit();
+    try server.start();
+    const client = try dns.Client.connectIp(testing.allocator, "127.0.0.1", server.tcp_port.?, .tcp);
+    defer client.deinit();
+
+    var worker = Worker{};
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{ &worker, client });
+    defer thread.join();
+    try handler.entered.waitTimeout(rt.io, rt.timeout(2 * std.time.ns_per_s));
+    // Let the caller enter its response wait. Only change the borrowed generation.
+    rt.sleep(50 * std.time.ns_per_ms);
+    worker.generation.store(1, .release);
+    try worker.done.waitTimeout(rt.io, rt.timeout(std.time.ns_per_s));
+    try testing.expect(worker.cancelled);
+    const stats = client.stats();
+    try testing.expectEqual(1, stats.outcomes.cancelled);
+    try testing.expectEqual(0, stats.in_flight);
 }
 
 test "validate echoed questions and distinguish DNS status, owner and class" {

@@ -149,8 +149,8 @@ fn exchange(self: *Client, msg: protocol.Message, opts: QueryOptions) Error![]u8
             pending.done = true;
             return if (deadline.cancelled()) error.Cancelled else error.Timeout;
         }
-        // A fallback has its own condition variable. Bound the wait
-        // so cancellation on the parent reaches this child as well.
+        // An external generation can change without signalling this query's
+        // condition variable. Bound the wait so we observe its cancellation.
         const wait = if (deadline.generation != null and deadline.generation != &self.cancel_epoch)
             @min(left, reader_poll_ms * std.time.ns_per_ms)
         else

@@ -91,7 +91,7 @@ pub const MulticastLimits = struct {
     max_total_bytes: usize = 8 * 1024 * 1024,
 };
 
-/// Per-query UDP sockets and a shared reader for TCP or multicast.
+/// Per-query UDP sockets and a shared reader for direct TCP or multicast.
 /// Call `deinit()` when finished.
 pub const Client = struct {
     allocator: Allocator,
@@ -120,7 +120,7 @@ pub const Client = struct {
 
     pool: ?*pool_mod.Pool = null,
     stats_store: metrics.Store,
-    // A temporary TCP fallback borrows its parent's counters until it is joined.
+    // Retained for compatibility. Fallback now records directly on this client.
     parent_store: ?*metrics.Store = null,
 
     /// Safe to poll during queries. The returned copy survives client teardown.
@@ -134,8 +134,13 @@ pub const Client = struct {
     pub fn connect(allocator: Allocator, config: Config) Error!*Client {
         if (config.tcp_pool.enabled and config.transport != .udp) return error.InvalidPoolConfig;
         const deadline = net.Deadline.init(config.default_timeout_ms);
-        const client = try Client.connectWithDeadline(allocator, config, deadline, null);
+        const client = try switch (config.transport) {
+            .udp => createUdp(allocator, config.server, config.default_timeout_ms, false),
+            .tcp => createTcp(allocator, config, deadline),
+        };
         errdefer client.deinit();
+        client.srv_policy = config.srv_policy;
+        client.udp_socket_retries = config.udp_socket_retries;
         if (config.tcp_pool.enabled)
             client.pool = try pool_mod.Pool.create(client, config.tcp_pool, deadline, openFallbackTcp);
         return client;
@@ -149,25 +154,16 @@ pub const Client = struct {
         return sock;
     }
 
-    fn connectWithDeadline(allocator: Allocator, config: Config, deadline: net.Deadline, fallback_parent: ?*Client) Error!*Client {
-        const client = try switch (config.transport) {
-            .udp => createUdp(allocator, config.server, config.default_timeout_ms, false),
-            .tcp => blk: {
-                const start = rt.now();
-                const result = openTcp(config.server, deadline);
-                const sample = metrics.TcpSample.connection(start, if (result) |_| null else |err| err);
-                if (config.tcp_connect_monitor) |monitor| monitor.record(sample);
-                if (fallback_parent) |parent| meter(parent).recordConnect(sample);
+    fn createTcp(allocator: Allocator, config: Config, deadline: net.Deadline) Error!*Client {
+        const start = rt.now();
+        const result = openTcp(config.server, deadline);
+        const sample = metrics.TcpSample.connection(start, if (result) |_| null else |err| err);
+        if (config.tcp_connect_monitor) |monitor| monitor.record(sample);
 
-                const sock = try result;
-                errdefer net.closeSocket(sock);
-                const tcp = try initWithSocket(allocator, sock, config.server, .tcp, config.default_timeout_ms, false, fallback_parent);
-                if (fallback_parent == null) meter(tcp).recordConnect(sample);
-                break :blk tcp;
-            },
-        };
-        client.srv_policy = config.srv_policy;
-        client.udp_socket_retries = config.udp_socket_retries;
+        const sock = try result;
+        errdefer net.closeSocket(sock);
+        const client = try initWithSocket(allocator, sock, config.server, .tcp, config.default_timeout_ms, false);
+        meter(client).recordConnect(sample);
         return client;
     }
 
@@ -208,7 +204,7 @@ pub const Client = struct {
     ) Error!*Client {
         // Unicast requests use independent connected UDP sockets (peer filtering
         // and a fresh OS-selected source port for every concurrent request).
-        if (!is_multicast) return initWithSocket(allocator, null, server, .udp, default_timeout_ms, false, null);
+        if (!is_multicast) return initWithSocket(allocator, null, server, .udp, default_timeout_ms, false);
         const family = posix.family(&server);
         const sock = posix.socket(family, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK, posix.IPPROTO.UDP) catch |err| return socketError(err);
         errdefer net.closeSocket(sock);
@@ -223,7 +219,7 @@ pub const Client = struct {
             std.Io.net.IpAddress{ .ip6 = .unspecified(0) };
 
         posix.bind(sock, bind_addr) catch return error.SocketError;
-        return initWithSocket(allocator, sock, server, .udp, default_timeout_ms, is_multicast, null);
+        return initWithSocket(allocator, sock, server, .udp, default_timeout_ms, is_multicast);
     }
 
     fn initWithSocket(
@@ -233,7 +229,6 @@ pub const Client = struct {
         transport: Transport,
         default_timeout_ms: u64,
         is_multicast: bool,
-        fallback_parent: ?*Client,
     ) Error!*Client {
         const self = try allocator.create(Client);
         errdefer allocator.destroy(self);
@@ -246,13 +241,12 @@ pub const Client = struct {
             .default_timeout_ms = default_timeout_ms,
             .is_multicast = is_multicast,
             .stats_store = metrics.Store.init(),
-            .parent_store = if (fallback_parent) |parent| meter(parent) else null,
         };
 
         if (sock != null) {
             self.reader_thread = switch (transport) {
                 .udp => std.Thread.spawn(.{}, reader.udpReaderLoop, .{self}),
-                .tcp => std.Thread.spawn(.{}, reader.tcpReaderLoop, .{ self, fallback_parent != null }),
+                .tcp => std.Thread.spawn(.{}, reader.tcpReaderLoop, .{self}),
             } catch return error.NetworkError;
         }
         return self;

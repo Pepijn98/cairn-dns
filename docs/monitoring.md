@@ -45,7 +45,7 @@ std.debug.print("{d:.1} queries/s, p99 {d:.3} ms, {d} NXDOMAIN\n", .{
 | `udp`, `tcp`, `mdns` | Complete sends, received messages, ignored messages and DNS payload bytes. Receive totals include unmatched packets. TCP framing and network headers are excluded. |
 | `responsesFor(code)`, `truncated_responses` | Matched response headers before typed lookup processing. Each matched packet counts once even when several multicast queries share it. |
 | `udp_truncated_responses`, `udpTruncationPercent()` | Matched unicast UDP replies with TC set, as a count and percentage of matched UDP replies. Includes raw queries. Ignores unmatched packets, TCP and multicast. |
-| `tcp_connect` | TCP socket setup and connection establishment, ending before reader startup. Includes direct connects, prewarming and actual fallback connection attempts. Reuse adds no sample. |
+| `tcp_connect` | TCP socket setup and connection establishment for direct connects, prewarming and fallback attempts. Excludes reader startup for direct TCP. Reuse adds no sample. |
 | `tcp_fallback` | TCP retries from the decision to retry through connection, response, cleanup and typed lookup validation. Excludes the original UDP exchange. |
 | `tcp_fallbacks`, `multicast_duplicates` | TCP retries started and duplicate replies suppressed per multicast collection. |
 

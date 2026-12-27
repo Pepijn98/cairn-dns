@@ -26,7 +26,7 @@ pub fn udpReaderLoop(self: *Client) void {
                 continue;
             },
         };
-        _ = dispatchResponse(self, buf[0..n]);
+        dispatchResponse(self, buf[0..n]);
     }
 }
 
@@ -35,7 +35,7 @@ pub fn disconnect(self: *Client, err: Error) void {
     failAllPending(self, err);
 }
 
-pub fn tcpReaderLoop(self: *Client, single_response: bool) void {
+pub fn tcpReaderLoop(self: *Client) void {
     var decoder = protocol.FrameDecoder.init(self.allocator);
     defer decoder.deinit();
 
@@ -70,20 +70,16 @@ pub fn tcpReaderLoop(self: *Client, single_response: bool) void {
                 return;
             }) orelse break;
             defer self.allocator.free(frame);
-            // A fallback has no further queries. Avoid another socket poll
-            // while the caller joins this reader after the matching reply.
-            const matched = dispatchResponse(self, frame);
-            if (single_response and matched) return;
+            dispatchResponse(self, frame);
         }
     }
 }
 
-/// True when this packet was delivered to a pending query.
-fn dispatchResponse(self: *Client, packet: []const u8) bool {
+fn dispatchResponse(self: *Client, packet: []const u8) void {
     const transport: metrics.Transport = if (self.is_multicast) .mdns else .tcp;
     if (packet.len < protocol.header_len or packet[2] & 0x80 == 0) {
         meter(self).received(transport, packet, false);
-        return false;
+        return;
     }
     const id = std.mem.readInt(u16, packet[0..2], .big);
 
@@ -94,9 +90,9 @@ fn dispatchResponse(self: *Client, packet: []const u8) bool {
     var matched = false;
     defer meter(self).received(transport, packet, matched);
 
-    if (self.is_multicast) matched = multicast.dispatch(self, id, packet) orelse return false;
+    if (self.is_multicast) matched = multicast.dispatch(self, id, packet) orelse return;
     if (self.pending_unicast.get(id)) |q| {
-        if (!self.is_multicast and !matches(q.request, packet)) return false;
+        if (!self.is_multicast and !matches(q.request, packet)) return;
         const copy = self.allocator.dupe(u8, packet) catch null;
         q.mutex.lock();
         if (!q.done) {
@@ -109,7 +105,6 @@ fn dispatchResponse(self: *Client, packet: []const u8) bool {
         }
         q.mutex.unlock();
     }
-    return matched;
 }
 
 pub fn failAllPending(self: *Client, err: Error) void {
