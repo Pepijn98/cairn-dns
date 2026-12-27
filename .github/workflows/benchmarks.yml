@@ -1,4 +1,4 @@
-name: Synchronous fallback final validation
+name: Windows four-caller UDP tail control
 
 on:
   workflow_dispatch:
@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, macos-15, ubuntu-24.04]
+        os: [windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 55
     defaults:

@@ -76,12 +76,7 @@ def main():
     paths = dict(zip(("base", "sync"), sys.argv[1:] or ["base", "sync"]))
     exes = {k: str((Path(p) / exe).resolve(strict=True)) for k, p in paths.items()}
     for block in range(17):  # exclude block zero
-        if os_name == "Linux":
-            cases = [("fresh", 4, n) for n in (800, 8000)]
-        else:
-            modes = ["fresh", "udp", "pool"]
-            k = block % 3
-            cases = [(m, c, 800) for m in modes[k:]+modes[:k] for c in (1, 4)]
+        cases = [("udp", 4, n) for n in (800, 8000)]
         if block % 4 >= 2:
             cases.reverse()
         for mode, callers, n in cases:
