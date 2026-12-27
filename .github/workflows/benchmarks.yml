@@ -1,41 +1,50 @@
-name: Loopback benchmarks
+name: Paired Zig loopback benchmarks
 
 on:
   workflow_dispatch:
     inputs:
       stress:
-        description: Include the million-query UDP stress test
+        description: Include three pairs of million-query stress trials
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
 
 jobs:
-  benchmark:
-    name: ${{ matrix.os }} / ReleaseSafe
+  compare:
+    name: ${{ matrix.os }} / paired
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2025, ubuntu-24.04, macos-15]
-
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          version: 0.17.1
-          cache-key: safe
+          ref: ab8243c876bd54ea292af0ada706423831f72f68
+          path: 0.15.2
+          persist-credentials: false
 
-      - name: Record runner hardware
-        shell: bash
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 6486b556408681281fa04f5121262e482275dfa2
+          path: 0.17.1
+          persist-credentials: false
+
+      - name: Record runner and revisions
         run: |
-          zig version
           echo "$RUNNER_OS $RUNNER_ARCH"
+          git -C 0.15.2 rev-parse HEAD
+          git -C 0.17.1 rev-parse HEAD
           case "$RUNNER_OS" in
             Linux)
               lscpu
@@ -45,21 +54,60 @@ jobs:
               sysctl machdep.cpu.brand_string hw.logicalcpu hw.memsize
               ;;
             Windows)
-              echo "$PROCESSOR_IDENTIFIER"
               echo "Logical CPUs: $NUMBER_OF_PROCESSORS"
               pwsh -NoProfile -Command 'Get-CimInstance Win32_Processor | Select-Object Name; (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory'
               ;;
           esac
 
-      - name: Measure lookup paths and TCP pooling
-        shell: bash
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.15.2
+          use-cache: false
+
+      - name: Compile baseline
+        working-directory: 0.15.2
         run: |
-          for round in 1 2 3 4 5; do
-            echo "Round $round"
-            zig build stats -Doptimize=safe --summary all -- --summary
-            zig build stats -Doptimize=safe --summary all -- --benchmark-pool
+          test "$(zig version)" = 0.15.2
+          zig build-exe -OReleaseSafe --dep dns -Mroot=examples/stats.zig -OReleaseSafe -Mdns=src/root.zig --name dns-stats
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.17.1
+          use-cache: false
+
+      - name: Compile migration and common RSS monitor
+        run: |
+          test "$(zig version)" = 0.17.1
+          zig build-exe .github/measure.zig -Odebug --name measure
+          cd 0.17.1
+          zig build-exe -Osafe --dep dns -Mroot=examples/stats.zig -Osafe -Mdns=src/root.zig --name dns-stats
+
+      - name: Warm up both builds and alternate 15 pairs
+        run: |
+          set -euo pipefail
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
+          for pair in {0..15}; do
+            order="0.15.2 0.17.1"
+            if (( pair % 2 == 0 )); then order="0.17.1 0.15.2"; fi
+            for version in $order; do
+              echo "PAIR short $pair $version"
+              "./$version/dns-stats$ext" --summary | awk '{$1=$1; print}'
+              "./$version/dns-stats$ext" --benchmark-pool | awk '{$1=$1; print}'
+            done
           done
 
-      - name: Stress UDP socket setup
+      - name: Alternate three stress pairs starting in reverse order
         if: inputs.stress
-        run: zig build stats -Doptimize=safe --summary all -- --measure-stress-udp
+        run: |
+          set -euo pipefail
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
+          for pair in 1 2 3; do
+            order="0.17.1 0.15.2"
+            if (( pair % 2 == 0 )); then order="0.15.2 0.17.1"; fi
+            for version in $order; do
+              echo "PAIR stress $pair $version"
+              "./measure$ext" "./$version/dns-stats$ext" --stress-udp
+            done
+          done
