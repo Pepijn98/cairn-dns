@@ -1,0 +1,53 @@
+name: Code coverage
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    outputs:
+      percent: ${{ steps.coverage.outputs.percent }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          cache-key: coverage
+      - id: coverage
+        name: Measure Windows Debug line coverage
+        run: python -u .github/measure_coverage.py
+
+  publish:
+    needs: measure
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Update the badge only for the current master commit
+        env:
+          PERCENT: ${{ needs.measure.outputs.percent }}
+        run: |
+          [[ "$PERCENT" =~ ^[0-9]{1,3}\.[0-9]$ ]]
+          if [[ "$(git ls-remote origin refs/heads/master | cut -f1)" != "$GITHUB_SHA" ]]; then
+            echo "A newer push superseded this measurement."
+            exit 0
+          fi
+          pattern='(img.shields.io/badge/code%20coverage-)[0-9]+\.[0-9](%25-)'
+          grep -Eq "$pattern" README.md
+          sed -Ei "s|$pattern|\1$PERCENT\2|" README.md
+          git diff --quiet -- README.md && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update code coverage badge to $PERCENT%" -- README.md
+          git push origin HEAD:master
