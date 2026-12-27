@@ -1,28 +1,15 @@
-name: Paired Zig loopback benchmarks
+name: Linux fresh TCP fallback timings
 
 on:
   workflow_dispatch:
-    inputs:
-      stress:
-        description: Include three pairs of million-query stress trials
-        type: boolean
-        default: true
 
 permissions:
   contents: read
 
 jobs:
   compare:
-    name: ${{ matrix.os }} / paired
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2025, macos-15]
-    defaults:
-      run:
-        shell: bash
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,88 +29,47 @@ jobs:
 
       - name: Record runner and revisions
         run: |
-          echo "$RUNNER_OS $RUNNER_ARCH"
+          uname -a
+          lscpu
+          cat /proc/sys/net/ipv4/{ip_local_port_range,tcp_tw_reuse}
+          git rev-parse HEAD
           git -C 0.15.2 rev-parse HEAD
           git -C 0.17.1 rev-parse HEAD
-          case "$RUNNER_OS" in
-            Linux)
-              lscpu
-              grep MemTotal /proc/meminfo
-              ;;
-            macOS)
-              sysctl machdep.cpu.brand_string hw.logicalcpu hw.memsize net.inet.ip.portrange.first net.inet.ip.portrange.last net.inet.tcp.msl
-              ;;
-            Windows)
-              netsh int ipv4 show dynamicport tcp
-              echo "Logical CPUs: $NUMBER_OF_PROCESSORS"
-              pwsh -NoProfile -Command 'Get-CimInstance Win32_Processor | Select-Object Name; (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory'
-              ;;
-          esac
 
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.15.2
           use-cache: false
-
-      - name: Compile baseline
-        working-directory: 0.15.2
-        run: |
-          test "$(zig version)" = 0.15.2
-          zig build-exe -OReleaseSafe --dep dns -Mroot=examples/stats.zig -OReleaseSafe -Mdns=src/root.zig --name dns-stats
+      - run: bash .github/phase2/build.sh 0.15.2 -OReleaseSafe
 
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
         with:
           version: 0.17.1
           use-cache: false
+      - run: bash .github/phase2/build.sh 0.17.1 -Osafe
 
-      - name: Compile migration and common RSS monitor
-        run: |
-          test "$(zig version)" = 0.17.1
-          zig build-exe .github/measure.zig -Odebug --name measure
-          cd 0.17.1
-          zig build-exe -Osafe --dep dns -Mroot=examples/stats.zig -Osafe -Mdns=src/root.zig --name dns-stats
-
-      - name: Warm up both builds and alternate 15 pairs
+      - name: Warm up and measure 16 balanced pairs per mode
+        shell: bash
         run: |
           set -euo pipefail
-          ext=""
-          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
-          # Each suite opens roughly 2,000 connections. Reserve room for
-          # both halves before a pair so cooldown never separates the builds.
-          wait_for_ports() {
-            local count
-            for attempt in {1..100}; do
-              count=$(netstat -an -p tcp | awk '/TIME_WAIT/ {n++} END {print n+0}')
-              echo "Before pair $1, TIME_WAIT $count"
-              if (( count <= 10000 )); then return 0; fi
-              sleep 5
-            done
-            echo "TCP sockets did not drain within the cooldown window"
-            return 1
-          }
-          for pair in {0..15}; do
-            wait_for_ports "$pair"
-            order="0.15.2 0.17.1"
-            if (( pair % 2 == 0 )); then order="0.17.1 0.15.2"; fi
-            for version in $order; do
-              echo "PAIR short $pair $version"
-              "./$version/dns-stats$ext" --summary | awk '{$1=$1; print}'
-              "./$version/dns-stats$ext" --benchmark-pool | awk '{$1=$1; print}'
-              sleep 2
-            done
-          done
-
-      - name: Alternate three stress pairs starting in reverse order
-        if: inputs.stress
-        run: |
-          set -euo pipefail
-          ext=""
-          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
-          for pair in 1 2 3; do
-            order="0.17.1 0.15.2"
-            if (( pair % 2 == 0 )); then order="0.15.2 0.17.1"; fi
-            for version in $order; do
-              echo "PAIR stress $pair $version"
-              "./measure$ext" "./$version/dns-stats$ext" --stress-udp
+          for pair in {0..16}; do
+            versions="0.15.2 0.17.1"
+            modes="stock probe"
+            if (( pair % 2 == 0 )); then versions="0.17.1 0.15.2"; fi
+            if (( pair % 4 >= 2 )); then modes="probe stock"; fi
+            for mode in $modes; do
+              # Keep both halves together, including on kernels with slow port reuse.
+              for attempt in {1..60}; do
+                tw=$(ss -Htan state time-wait | wc -l)
+                if (( tw <= 10000 )); then break; fi
+                sleep 2
+              done
+              (( tw <= 10000 ))
+              echo "TW $pair $mode $tw"
+              for version in $versions; do
+                echo "PAIR $pair $mode $version"
+                /usr/bin/time -f 'FAULTS %R %F' "./$version/$mode" --benchmark-pool 2>&1
+                sleep 1
+              done
             done
           done
