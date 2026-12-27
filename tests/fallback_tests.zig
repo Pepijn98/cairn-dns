@@ -76,19 +76,20 @@ test "a refused fallback counts against both TCP phases without a TCP send" {
     var server = dns.Server.init(testing.allocator, .{ .tcp = false }, dns.Handler.init(&mock, MockServer.handle));
     defer server.deinit();
 
-    // Sample both transports together because Windows can exclude different
-    // port ranges for UDP and TCP. Only retry fixture setup.
+    // Let the OS choose a usable TCP port. Windows can exclude different
+    // ports for UDP, so retry setup if the same port is unavailable there.
     for (0..32) |_| {
-        server.config.port = rt.random.intRangeAtMost(u16, 49152, 65535);
-        const refused = RefusedTcp.init(server.config.port) catch |err| switch (err) {
+        const refused = RefusedTcp.init(0) catch |err| switch (err) {
             error.AddressInUse, error.AccessDenied => continue,
             else => return err,
         };
         defer refused.deinit();
+        server.config.port = refused.address.getPort();
         server.start() catch |err| switch (err) {
             error.AddressInUse, error.AccessDenied => continue,
             else => return err,
         };
+        try testing.expectEqual(refused.address.getPort(), server.udp_port.?);
         const c = try dns.Client.createUdp(testing.allocator, refused.address, 5000, false);
         defer c.deinit();
         try testing.expectError(error.NetworkError, c.lookupA("big.example", 80));
