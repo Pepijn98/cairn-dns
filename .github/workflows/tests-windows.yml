@@ -4,9 +4,6 @@ on:
   workflow_dispatch:
   push:
     branches: [master]
-    paths:
-      - .github/workflows/tests-windows.yml
-      - .github/workflows/tests.yml
 
 permissions:
   contents: read
