@@ -10,7 +10,6 @@
         "src",
         "tests",
         "examples",
-        "docs",
         "LICENSE",
         "README.md",
     },

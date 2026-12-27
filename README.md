@@ -2,9 +2,9 @@
 
 A client, server and wire codec for DNS over UDP and TCP, with multicast DNS,
 SRV discovery and built-in metrics. Targets **Zig 0.17.1** on Windows, Linux and
-macOS. [Upgrading from 0.15.2](docs/development.md#moving-from-zig-0152)
+macOS. [Upgrading from 0.15.2](https://github.com/Pepijn98/DNSClient/wiki/Development#moving-from-zig-0152)
 
-[Quick start](#quick-start) · [Usage](docs/usage.md) · [Monitoring](docs/monitoring.md) · [Benchmarks](docs/benchmarks.md) · [Development](docs/development.md)
+[Quick start](#quick-start) · [Wiki](https://github.com/Pepijn98/DNSClient/wiki) · [Usage](https://github.com/Pepijn98/DNSClient/wiki/Usage) · [Monitoring](https://github.com/Pepijn98/DNSClient/wiki/Monitoring) · [Benchmarks](https://github.com/Pepijn98/DNSClient/wiki/Benchmarks) · [Development](https://github.com/Pepijn98/DNSClient/wiki/Development)
 
 ## DNS lookup stats
 
@@ -22,12 +22,12 @@ five rounds of 200 sequential lookups with Zig 0.17.1 in safe mode.
 
 The last two rows fetch the same reply. A truncated UDP response requires a
 fresh TCP connection unless the client can reuse one. With four callers and
-10% fallback, [TCP pooling](docs/usage.md#opt-in-tcp-pooling) cut p95 by 91%
+10% fallback, [TCP pooling](https://github.com/Pepijn98/DNSClient/wiki/Usage#opt-in-tcp-pooling) cut p95 by 91%
 on Windows and 82% on Linux. On macOS, p95 barely changed and throughput fell 17%.
 
 Each runner also completed **one million lookups without a timeout or failure**.
 
-[Full results](docs/benchmarks.md#runner-comparison) · [Stress test and memory](docs/benchmarks.md#sustained-load) · [Methodology](docs/benchmarks.md#reproduce-the-run)
+[Full results](https://github.com/Pepijn98/DNSClient/wiki/Benchmarks#runner-comparison) · [Stress test and memory](https://github.com/Pepijn98/DNSClient/wiki/Benchmarks#sustained-load) · [Methodology](https://github.com/Pepijn98/DNSClient/wiki/Benchmarks#reproduce-the-run)
 
 ## Quick start
 
@@ -70,10 +70,10 @@ status and truncation flag.
 
 | Task | Where to start |
 | --- | --- |
-| Configure a resolver or reuse connections | [Client examples](docs/usage.md#client) · [TCP pool settings](docs/usage.md#opt-in-tcp-pooling) · [Cancellation](docs/usage.md#cooperative-cancellation) |
-| Discover services or parse packets | [SRV](docs/usage.md#srv-operation-budgets) · [mDNS](docs/usage.md#multicast-dns) · [Wire format](docs/usage.md#wire-format) |
-| Run a DNS server | [Server example](docs/usage.md#dns-server) · [UDP limits](docs/usage.md#server-exposure-and-udp-limits) · [TCP limits](docs/usage.md#tcp-server-limits) |
-| Monitor a client | [Counters and latency](docs/monitoring.md#reading-a-snapshot) · [Socket health](docs/monitoring.md#udp-socket-health) · [Prometheus](docs/monitoring.md#prometheus) |
-| Reproduce results or contribute | [Benchmarks](docs/benchmarks.md) · [Tests and fuzzing](docs/development.md) · [Source map](docs/development.md#source-map) |
+| Configure a resolver or reuse connections | [Client examples](https://github.com/Pepijn98/DNSClient/wiki/Usage#client) · [TCP pool settings](https://github.com/Pepijn98/DNSClient/wiki/Usage#opt-in-tcp-pooling) · [Cancellation](https://github.com/Pepijn98/DNSClient/wiki/Usage#cooperative-cancellation) |
+| Discover services or parse packets | [SRV](https://github.com/Pepijn98/DNSClient/wiki/Usage#srv-operation-budgets) · [mDNS](https://github.com/Pepijn98/DNSClient/wiki/Usage#multicast-dns) · [Wire format](https://github.com/Pepijn98/DNSClient/wiki/Usage#wire-format) |
+| Run a DNS server | [Server example](https://github.com/Pepijn98/DNSClient/wiki/Usage#dns-server) · [UDP limits](https://github.com/Pepijn98/DNSClient/wiki/Usage#server-exposure-and-udp-limits) · [TCP limits](https://github.com/Pepijn98/DNSClient/wiki/Usage#tcp-server-limits) |
+| Monitor a client | [Counters and latency](https://github.com/Pepijn98/DNSClient/wiki/Monitoring#reading-a-snapshot) · [Socket health](https://github.com/Pepijn98/DNSClient/wiki/Monitoring#udp-socket-health) · [Prometheus](https://github.com/Pepijn98/DNSClient/wiki/Monitoring#prometheus) |
+| Reproduce results or contribute | [Benchmarks](https://github.com/Pepijn98/DNSClient/wiki/Benchmarks) · [Tests and fuzzing](https://github.com/Pepijn98/DNSClient/wiki/Development) · [Source map](https://github.com/Pepijn98/DNSClient/wiki/Development#source-map) |
 
 Originally ported from [orlandos-nl/DNSClient](https://github.com/orlandos-nl/DNSClient).
