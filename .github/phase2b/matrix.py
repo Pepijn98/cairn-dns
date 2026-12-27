@@ -1,4 +1,4 @@
-"""Run one complete, order-balanced 2x2 experiment on a Linux VM."""
+"""Run one complete, order-balanced 3x2 experiment on a Linux VM."""
 import json
 import resource
 import select
@@ -6,13 +6,12 @@ import subprocess as sp
 import time
 
 OLD, NEW = "0.15.2", "0.17.1"
-CELLS = [(OLD, OLD), (NEW, OLD), (NEW, NEW), (OLD, NEW)]
-GROUPS = [("stock", 1), ("stock", 4), ("probe", 1), ("probe", 4)]
+CELLS = [(c, s) for c in (OLD, NEW, "sync") for s in (OLD, NEW)]
 
 
-def order(items, row):
-    # Williams design. Each treatment follows every other one once per cycle.
-    return [items[(row + offset) % 4] for offset in (0, 1, 3, 2)]
+def order(row):
+    # Every combination follows each other combination once per six blocks.
+    return [CELLS[(row + offset) % 6] for offset in (0, 1, 5, 2, 4, 3)]
 
 
 def port_check():
@@ -74,13 +73,13 @@ def measure(mode, callers, client, server):
                 server_usage=difference(midpoint, end), stages=metrics)
 
 
-for block in range(17):
-    # Block zero warms up all four combinations, builds and caller counts.
-    for group_index, (mode, callers) in enumerate(order(GROUPS, block)):
-        tw = port_check()  # No port cooldown inside a four-way comparison.
-        row = (block - 1) // 4 + group_index if block else 0
-        for position, (client, server) in enumerate(order(CELLS, row), start=1):
-            record = measure(mode, callers, client, server)
-            record.update(block=block, mode=mode, callers=callers, position=position,
+# All three builds use the same external timing harness, with no stage probes.
+for block in range(19):
+    for group_index, callers in enumerate((1, 4) if block % 2 else (4, 1)):
+        tw = port_check()
+        row = block - 1 + (3 if callers == 4 else 0)
+        for position, (client, server) in enumerate(order(row), start=1):
+            record = measure("stock", callers, client, server)
+            record.update(block=block, callers=callers, position=position,
                           group=group_index + 1, time_wait=tw)
             print("OBS", json.dumps(record, separators=(",", ":")), flush=True)

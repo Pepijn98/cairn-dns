@@ -1,4 +1,4 @@
-name: Linux split-process TCP fallback matrix
+name: Synchronous fallback versus two Linux servers
 
 on:
   workflow_dispatch:
@@ -23,8 +23,14 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 6486b556408681281fa04f5121262e482275dfa2
+          ref: 61d98023e844fa4a08d46f5d56d819ed870790ee
           path: 0.17.1
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 667e5d97e08ff5d457141355496d141100942fe2
+          path: sync
           persist-credentials: false
 
       - name: Record runner and revisions
@@ -35,18 +41,36 @@ jobs:
           git rev-parse HEAD
           git -C 0.15.2 rev-parse HEAD
           git -C 0.17.1 rev-parse HEAD
+          git -C sync rev-parse HEAD
+          diff -qr 0.17.1/examples sync/examples
 
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.15.2
           use-cache: false
-      - run: bash .github/phase2b/build.sh 0.15.2 -OReleaseSafe
+      - name: Compile historical reference
+        run: |
+          test "$(zig version)" = 0.15.2
+          python3 .github/phase2b/split.py 0.15.2
+          cd 0.15.2
+          zig build-exe -OReleaseSafe --dep dns -Mroot=examples/stats.zig -OReleaseSafe -Mdns=src/root.zig --name stock
 
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
         with:
           version: 0.17.1
           use-cache: false
-      - run: bash .github/phase2b/build.sh 0.17.1 -Osafe
+      - name: Compile main and experimental client with identical flags
+        run: |
+          test "$(zig version)" = 0.17.1
+          for tree in 0.17.1 sync; do
+            python3 .github/phase2b/split.py "$tree"
+            (cd "$tree" && zig build-exe -Osafe --dep dns -Mroot=examples/stats.zig -Osafe -Mdns=src/root.zig --name stock)
+          done
+          for tree in 0.15.2 0.17.1 sync; do
+            git -C "$tree" diff --exit-code -- src
+            echo "ELF $tree"
+            readelf -Wl "$tree/stock" | grep ' TLS '
+          done
 
-      - name: Warm up and measure 16 balanced four-way blocks
+      - name: Warm up and measure 18 balanced blocks per caller count
         run: python3 .github/phase2b/matrix.py

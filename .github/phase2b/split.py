@@ -74,7 +74,10 @@ text = between(text, "    // The local stress run", "    const client = try dns.
 text = text.replace("server.udp_port.?", "port")
 text = between(text, "    const qps =", "    return s;", r'''    if (s.completed() != samples.len or s.in_flight != 0 or s.tcp_connect.ok != samples.len or
         s.outcomes.timeout != 0 or s.outcomes.failed != 0 or s.udp_socket_resource_errors != 0 or
-        s.pool.hits != 0) return error.UnexpectedStats;
+        s.udp.received != samples.len or s.udp.ignored != 0 or s.tcp.ignored != 0 or
+        s.udp_truncated_responses != samples.len or s.tcp.received != samples.len or
+        s.tcp_fallback.completed() != samples.len or s.tcp_connect.completed() != samples.len or
+        s.pool.hits != 0 or s.pool.misses != 0) return error.UnexpectedStats;
     var total: u64 = 0;
     for (samples) |ns| total += ns;
     try out.print("RESULT {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
