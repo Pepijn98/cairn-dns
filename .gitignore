@@ -32,3 +32,6 @@ zig-out/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Local AI agent handoff state
+HANDOFF.md
