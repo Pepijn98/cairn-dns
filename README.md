@@ -1,5 +1,11 @@
 # dns for Zig
 
+[![Minimum Zig version 0.17.1](https://img.shields.io/badge/Zig-0.17.1-F7A41D?logo=zig&logoColor=white)](build.zig.zon)
+[![Package version 2.0.0](https://img.shields.io/badge/version-2.0.0-007EC6)](build.zig.zon)
+[![Documentation wiki](https://img.shields.io/badge/docs-Wiki-8250DF?logo=github&logoColor=white)](https://github.com/Pepijn98/DNSClient/wiki)
+[![Windows line coverage 95.1%](https://img.shields.io/badge/Windows%20line%20coverage-95.1%25-2DA44E)](#test-coverage)
+[![Protocols UDP, TCP and mDNS](https://img.shields.io/badge/protocols-UDP%20%7C%20TCP%20%7C%20mDNS-008080)](https://github.com/Pepijn98/DNSClient/wiki/Usage)
+
 [![Windows tests](https://github.com/Pepijn98/DNSClient/actions/workflows/tests-windows.yml/badge.svg?branch=master)](https://github.com/Pepijn98/DNSClient/actions/workflows/tests-windows.yml?query=branch%3Amaster)
 [![Linux tests](https://github.com/Pepijn98/DNSClient/actions/workflows/tests-linux.yml/badge.svg?branch=master)](https://github.com/Pepijn98/DNSClient/actions/workflows/tests-linux.yml?query=branch%3Amaster)
 [![macOS tests](https://github.com/Pepijn98/DNSClient/actions/workflows/tests-macos.yml/badge.svg?branch=master)](https://github.com/Pepijn98/DNSClient/actions/workflows/tests-macos.yml?query=branch%3Amaster)
@@ -69,6 +75,13 @@ pub fn main() !void {
 Typed lookups retry truncated UDP answers over TCP within the original
 deadline. Use `client.query()` to inspect the raw reply, including its DNS
 status and truncation flag.
+
+## Test coverage
+
+The coverage badge shows a snapshot from [`2f3e7ec`](https://github.com/Pepijn98/DNSClient/commit/2f3e7ec5de0e13ccacc9374dc0d0c00c2fa60404).
+On Windows, all 94 Debug tests passed with Zig 0.17.1. OpenCppCoverage 0.9.9.0
+recorded hits on 2,211 of 2,326 executable lines in `src/` (95.1%), counting
+each line once across all 10 test binaries.
 
 ## Guides
 
