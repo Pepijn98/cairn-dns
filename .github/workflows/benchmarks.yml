@@ -1,4 +1,4 @@
-name: Linux fresh TCP fallback timings
+name: Linux split-process TCP fallback matrix
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ permissions:
 jobs:
   compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,36 +40,13 @@ jobs:
         with:
           version: 0.15.2
           use-cache: false
-      - run: bash .github/phase2/build.sh 0.15.2 -OReleaseSafe
+      - run: bash .github/phase2b/build.sh 0.15.2 -OReleaseSafe
 
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
         with:
           version: 0.17.1
           use-cache: false
-      - run: bash .github/phase2/build.sh 0.17.1 -Osafe
+      - run: bash .github/phase2b/build.sh 0.17.1 -Osafe
 
-      - name: Warm up and measure 16 balanced pairs per mode
-        shell: bash
-        run: |
-          set -euo pipefail
-          for pair in {0..16}; do
-            versions="0.15.2 0.17.1"
-            modes="stock probe"
-            if (( pair % 2 == 0 )); then versions="0.17.1 0.15.2"; fi
-            if (( pair % 4 >= 2 )); then modes="probe stock"; fi
-            for mode in $modes; do
-              # Keep both halves together, including on kernels with slow port reuse.
-              for attempt in {1..60}; do
-                tw=$(ss -Htan state time-wait | wc -l)
-                if (( tw <= 10000 )); then break; fi
-                sleep 2
-              done
-              (( tw <= 10000 ))
-              echo "TW $pair $mode $tw"
-              for version in $versions; do
-                echo "PAIR $pair $mode $version"
-                /usr/bin/time -f 'FAULTS %R %F' "./$version/$mode" --benchmark-pool 2>&1
-                sleep 1
-              done
-            done
-          done
+      - name: Warm up and measure 16 balanced four-way blocks
+        run: python3 .github/phase2b/matrix.py
