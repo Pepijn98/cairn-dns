@@ -1,4 +1,4 @@
-name: Synchronous fallback versus two Linux servers
+name: Synchronous fallback final validation
 
 on:
   workflow_dispatch:
@@ -8,23 +8,24 @@ permissions:
 
 jobs:
   compare:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ab8243c876bd54ea292af0ada706423831f72f68
-          path: 0.15.2
           persist-credentials: false
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: 61d98023e844fa4a08d46f5d56d819ed870790ee
-          path: 0.17.1
+          path: base
           persist-credentials: false
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -36,41 +37,37 @@ jobs:
       - name: Record runner and revisions
         run: |
           uname -a
-          lscpu
-          cat /proc/sys/net/ipv4/{ip_local_port_range,tcp_tw_reuse}
+          case "$RUNNER_OS" in
+            Linux)
+              lscpu
+              cat /proc/sys/net/ipv4/{ip_local_port_range,tcp_tw_reuse} ;;
+            macOS)
+              sysctl machdep.cpu.brand_string hw.logicalcpu hw.memsize net.inet.ip.portrange.first net.inet.ip.portrange.last net.inet.tcp.msl ;;
+            Windows)
+              pwsh -NoProfile -Command 'Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors'
+              netsh int ipv4 show dynamicport tcp ;;
+          esac
           git rev-parse HEAD
-          git -C 0.15.2 rev-parse HEAD
-          git -C 0.17.1 rev-parse HEAD
+          git -C base rev-parse HEAD
           git -C sync rev-parse HEAD
-          diff -qr 0.17.1/examples sync/examples
-
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: 0.15.2
-          use-cache: false
-      - name: Compile historical reference
-        run: |
-          test "$(zig version)" = 0.15.2
-          python3 .github/phase2b/split.py 0.15.2
-          cd 0.15.2
-          zig build-exe -OReleaseSafe --dep dns -Mroot=examples/stats.zig -OReleaseSafe -Mdns=src/root.zig --name stock
+          diff -qr base/examples sync/examples
 
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
         with:
           version: 0.17.1
           use-cache: false
-      - name: Compile main and experimental client with identical flags
+      - name: Compile identical benchmark drivers with original library sources
         run: |
           test "$(zig version)" = 0.17.1
-          for tree in 0.17.1 sync; do
-            python3 .github/phase2b/split.py "$tree"
+          py=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then py=python; fi
+          echo "PYTHON_CMD=$py" >> "$GITHUB_ENV"
+          for tree in base sync; do
+            "$py" .github/validation/prepare.py "$tree"
             (cd "$tree" && zig build-exe -Osafe --dep dns -Mroot=examples/stats.zig -Osafe -Mdns=src/root.zig --name stock)
-          done
-          for tree in 0.15.2 0.17.1 sync; do
             git -C "$tree" diff --exit-code -- src
-            echo "ELF $tree"
-            readelf -Wl "$tree/stock" | grep ' TLS '
           done
+          diff -qr base/examples sync/examples
 
-      - name: Warm up and measure 18 balanced blocks per caller count
-        run: python3 .github/phase2b/matrix.py
+      - name: Warm up and measure 16 paired blocks
+        run: '"$PYTHON_CMD" .github/validation/run.py'
