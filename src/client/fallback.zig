@@ -2,7 +2,6 @@
 const rt = @import("../runtime.zig");
 const std = @import("std");
 const posix = @import("../socket.zig");
-const exchange = @import("exchange.zig");
 const reader = @import("reader.zig");
 const core = @import("core.zig");
 const protocol = @import("../protocol.zig");
@@ -16,13 +15,10 @@ const ioError = core.ioError;
 
 pub fn retry(self: *Client, host: protocol.Name, kind: protocol.RecordType, op: Operation) Error!protocol.Parsed(protocol.Message) {
     if (self.pool) |pool| return pooledFallback(self, pool, host, kind, op);
-    const tcp = try core.connectWithDeadline(self.allocator, .{
-        .server = self.server,
-        .transport = .tcp,
-        .default_timeout_ms = op.deadline.milliseconds(),
-    }, op.deadline, self);
-    defer tcp.deinit();
-    return exchange.queryMessage(tcp, host, kind, .{ .operation = op });
+    // This caller exclusively owns the fresh stream, including on partial I/O.
+    const sock = try core.openFallbackTcp(self, op.deadline);
+    defer net.closeSocket(sock);
+    return exchangeOne(self, sock, host, kind, op);
 }
 
 fn pooledFallback(self: *Client, pool: *pool_mod.Pool, host: protocol.Name, kind: protocol.RecordType, op: Operation) Error!protocol.Parsed(protocol.Message) {
@@ -31,7 +27,7 @@ fn pooledFallback(self: *Client, pool: *pool_mod.Pool, host: protocol.Name, kind
         const lease = try pool.acquire(op, retries != 0);
         var healthy = false;
         defer pool.release(lease, healthy);
-        const response = exchangePooled(self, lease.sock, host, kind, op) catch |err| {
+        const response = exchangeOne(self, lease.sock, host, kind, op) catch |err| {
             try op.check();
             if (lease.reused and retries < pool.config.stale_retries and
                 (err == error.ConnectionClosed or err == error.NetworkError))
@@ -46,9 +42,9 @@ fn pooledFallback(self: *Client, pool: *pool_mod.Pool, host: protocol.Name, kind
     }
 }
 
-// One borrower owns this stream for a complete framed exchange. Read
-// exactly one frame at a time, retaining no buffered data across leases.
-fn exchangePooled(self: *Client, sock: posix.socket_t, host: protocol.Name, kind: protocol.RecordType, op: Operation) Error!protocol.Parsed(protocol.Message) {
+// Read exactly one frame at a time until the matching reply. Never retain
+// buffered data across leases or let a partial frame outlive this operation.
+fn exchangeOne(self: *Client, sock: posix.socket_t, host: protocol.Name, kind: protocol.RecordType, op: Operation) Error!protocol.Parsed(protocol.Message) {
     try op.check();
     const msg = protocol.Message{
         .header = .{ .id = rt.random.int(u16), .options = .{ .rd = true } },
@@ -79,7 +75,9 @@ fn readExact(sock: posix.socket_t, dest: []u8, op: Operation) Error!void {
                 _ = net.waitReadable(sock, try op.deadline.pollMs()) catch return error.NetworkError;
                 continue;
             },
-            else => return ioError(err),
+            // The unpooled TCP reader reports terminal receive failures as
+            // ConnectionClosed. Pooled leases retain their retry classification.
+            else => return if (op.client.pool == null) error.ConnectionClosed else ioError(err),
         };
         if (n == 0) return error.ConnectionClosed;
         offset += n;

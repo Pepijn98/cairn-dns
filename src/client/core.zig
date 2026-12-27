@@ -137,7 +137,7 @@ pub const Client = struct {
         const client = try Client.connectWithDeadline(allocator, config, deadline, null);
         errdefer client.deinit();
         if (config.tcp_pool.enabled)
-            client.pool = try pool_mod.Pool.create(client, config.tcp_pool, deadline, openPooledTcp);
+            client.pool = try pool_mod.Pool.create(client, config.tcp_pool, deadline, openFallbackTcp);
         return client;
     }
 
@@ -147,13 +147,6 @@ pub const Client = struct {
         net.setKeepAlive(sock);
         connectTcpUntil(sock, server, deadline) catch |err| return ioError(err);
         return sock;
-    }
-
-    fn openPooledTcp(self: *Client, deadline: net.Deadline) Error!posix.socket_t {
-        const start = rt.now();
-        const result = openTcp(self.server, deadline);
-        meter(self).recordConnect(metrics.TcpSample.connection(start, if (result) |_| null else |err| err));
-        return result;
     }
 
     fn connectWithDeadline(allocator: Allocator, config: Config, deadline: net.Deadline, fallback_parent: ?*Client) Error!*Client {
@@ -330,7 +323,13 @@ pub fn operation(self: *Client) Operation {
     return .{ .client = self, .deadline = deadline };
 }
 
-pub const connectWithDeadline = Client.connectWithDeadline;
+/// Record each physical TCP connection attempt on the owning UDP client.
+pub fn openFallbackTcp(self: *Client, deadline: net.Deadline) Error!posix.socket_t {
+    const start = rt.now();
+    const result = Client.openTcp(self.server, deadline);
+    meter(self).recordConnect(metrics.TcpSample.connection(start, if (result) |_| null else |err| err));
+    return result;
+}
 
 pub fn socketError(err: anyerror) Error {
     return if (err == error.SystemResources) error.SystemResources else error.SocketError;

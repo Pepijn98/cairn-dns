@@ -214,3 +214,171 @@ test "a TCP response timeout is a fallback timeout, not a connection timeout" {
     try testing.expectEqual(0, stats.tcp_fallback.failed);
     try testing.expectEqual(0.0, stats.tcp_fallback.successPercent());
 }
+
+// Script the TCP peer directly so framing and matching are exercised through
+// the public typed UDP lookup, including its original metrics and deadline.
+const WirePeer = struct {
+    const sockets = dns.net.sockets;
+    const Socket = sockets.socket_t;
+    const Scenario = enum { replies, malformed, eof, close, timeout };
+
+    fn read(sock: Socket, bytes: []u8) !void {
+        var offset: usize = 0;
+        while (offset < bytes.len) {
+            if (!try dns.net.waitReadable(sock, 3000)) return error.Timeout;
+            const n = try dns.net.recv(sock, bytes[offset..], 0);
+            if (n == 0) return error.ConnectionClosed;
+            offset += n;
+        }
+    }
+
+    fn listen(server: *dns.Server) !Socket {
+        // TCP and UDP port exclusions can differ, especially on Windows.
+        for (0..32) |_| {
+            const sock = try sockets.socket(sockets.AF.INET, sockets.SOCK.STREAM, sockets.IPPROTO.TCP);
+            var owned = true;
+            defer if (owned) dns.net.closeSocket(sock);
+            try sockets.bind(sock, .{ .ip4 = .loopback(0) });
+            try sockets.listen(sock, 1);
+            server.config.port = try dns.net.localPort(sock);
+            server.start() catch |err| switch (err) {
+                error.AddressInUse, error.AccessDenied => continue,
+                else => return err,
+            };
+            owned = false;
+            return sock;
+        }
+        return error.NoAvailablePort;
+    }
+
+    const Caller = struct {
+        done: std.Io.Event = .unset,
+        failure: ?anyerror = null,
+
+        fn run(self: *Caller, c: *dns.Client) void {
+            defer self.done.set(rt.io);
+            const addresses = c.lookupA("big.example", 53) catch |err| {
+                self.failure = err;
+                return;
+            };
+            defer c.allocator.free(addresses);
+            if (addresses.len != 1 or !std.mem.eql(u8, &dns.net.ipv4Octets(addresses[0]), &.{ 192, 0, 2, 9 }))
+                self.failure = error.UnexpectedAnswer;
+        }
+    };
+
+    fn exercise(scenario: Scenario) !void {
+        var mock = MockServer{ .mode = .large };
+        var server = dns.Server.init(testing.allocator, .{ .tcp = false }, dns.Handler.init(&mock, MockServer.handle));
+        defer server.deinit();
+        const listener = try listen(&server);
+        defer dns.net.closeSocket(listener);
+        const c = try dns.Client.createUdp(testing.allocator, .{ .ip4 = .loopback(server.udp_port.?) }, if (scenario == .timeout) 750 else 5000, false);
+        defer c.deinit();
+        var caller = Caller{};
+        const thread = try std.Thread.spawn(.{}, Caller.run, .{ &caller, c });
+        defer {
+            c.close();
+            thread.join();
+        }
+        try testing.expect(try dns.net.waitReadable(listener, 3000));
+        var peer: std.Io.net.IpAddress = undefined;
+        const sock = try sockets.accept(listener, &peer, 0);
+        var open = true;
+        defer if (open) dns.net.closeSocket(sock);
+        var buf: [512]u8 = undefined;
+        try read(sock, buf[0..2]);
+        const size = std.mem.readInt(u16, buf[0..2], .big);
+        try testing.expect(size <= buf.len);
+        try read(sock, buf[0..size]);
+        var query = try dns.Message.parse(testing.allocator, buf[0..size]);
+        defer query.deinit();
+
+        var received: usize = 0;
+        switch (scenario) {
+            .replies, .malformed => {
+                var response = dns.server.errorResponse(query.value, .no_error);
+                response.answers = &.{
+                    .{ .name = "other.example", .ttl = 30, .data = .{ .a = .{ 192, 0, 2, 1 } } },
+                    .{ .name = "big.example", .ttl = 30, .data = .{ .a = .{ 192, 0, 2, 9 } } },
+                };
+                if (scenario == .replies) {
+                    response.header.id ^= 1;
+                    const wrong_id = try dns.protocol.encodeFrame(testing.allocator, try response.encodeInto(&buf));
+                    defer testing.allocator.free(wrong_id);
+                    response.header.id ^= 1;
+                    response.questions = &.{.{ .name = "big.example", .type = .aaaa }};
+                    const wrong_question = try dns.protocol.encodeFrame(testing.allocator, try response.encodeInto(&buf));
+                    defer testing.allocator.free(wrong_question);
+                    response.questions = query.value.questions;
+                    try dns.net.sendAll(sock, wrong_id);
+                    try dns.net.sendAll(sock, wrong_question);
+                    received += wrong_id.len + wrong_question.len - 4;
+                }
+                const packet = try response.encodeInto(&buf);
+                const len = packet.len - @as(usize, @intFromBool(scenario == .malformed));
+                const frame = try dns.protocol.encodeFrame(testing.allocator, packet[0..len]);
+                defer testing.allocator.free(frame);
+                try dns.net.sendAll(sock, frame[0..1]);
+                rt.sleep(5 * std.time.ns_per_ms);
+                try dns.net.sendAll(sock, frame[1..7]);
+                rt.sleep(5 * std.time.ns_per_ms);
+                try dns.net.sendAll(sock, frame[7..]);
+                received += len;
+            },
+            .eof => {
+                try dns.net.sendAll(sock, &.{ 0, 32, 0 });
+                dns.net.closeSocket(sock);
+                open = false;
+            },
+            .close, .timeout => {
+                try dns.net.sendAll(sock, &.{0});
+                if (scenario == .close) c.close();
+            },
+        }
+        try caller.done.waitTimeout(rt.io, rt.timeout(2 * std.time.ns_per_s));
+        const stats = c.stats();
+        try testing.expectEqual(1, stats.completed());
+        try testing.expectEqual(0, stats.in_flight);
+        try testing.expectEqual(1, stats.tcp_connect.ok);
+        try testing.expectEqual(1, stats.tcp_fallback.completed());
+        try testing.expectEqual(1, stats.tcp.sent);
+        try testing.expectEqual(size, stats.tcp.bytes_sent);
+        try testing.expectEqual(received, stats.tcp.bytes_received);
+        try testing.expectEqualDeep(dns.TcpPoolStats{}, stats.pool);
+        switch (scenario) {
+            .replies => {
+                if (caller.failure) |err| return err;
+                try testing.expectEqual(3, stats.tcp.received);
+                try testing.expectEqual(2, stats.tcp.ignored);
+                try testing.expectEqual(1, stats.tcp_fallback.ok);
+            },
+            .malformed, .eof => {
+                try testing.expect((caller.failure orelse return error.ExpectedFailure) == if (scenario == .eof) error.ConnectionClosed else error.TruncatedData);
+                try testing.expectEqual(1, stats.tcp_fallback.failed);
+            },
+            .close => {
+                try testing.expect((caller.failure orelse return error.ExpectedFailure) == error.Cancelled);
+                try testing.expectEqual(1, stats.tcp_fallback.cancelled);
+            },
+            .timeout => {
+                try testing.expect((caller.failure orelse return error.ExpectedFailure) == error.Timeout);
+                try testing.expectEqual(1, stats.tcp_fallback.timeout);
+            },
+        }
+    }
+};
+
+test "fresh fallback ignores mismatches, assembles split frames and filters owners" {
+    try WirePeer.exercise(.replies);
+}
+
+test "fresh fallback distinguishes malformed DNS from EOF mid-frame" {
+    try WirePeer.exercise(.malformed);
+    try WirePeer.exercise(.eof);
+}
+
+test "fresh fallback cancels or times out with a partial length prefix" {
+    try WirePeer.exercise(.close);
+    try WirePeer.exercise(.timeout);
+}
