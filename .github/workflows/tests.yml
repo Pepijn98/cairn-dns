@@ -1,23 +1,23 @@
-name: Cross-platform tests
+name: Shared Zig tests
 
 on:
-  workflow_dispatch:
-  push:
-    branches: [master]
-    paths: [.github/workflows/tests.yml]
+  workflow_call:
+    inputs:
+      os:
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   test:
-    name: ${{ matrix.os }} / ${{ matrix.optimize == 'debug' && 'Debug' || 'ReleaseSafe' }}
-    runs-on: ${{ matrix.os }}
+    name: ${{ inputs.os }} / ${{ matrix.optimize == 'debug' && 'Debug' || 'ReleaseSafe' }}
+    runs-on: ${{ inputs.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, ubuntu-24.04, macos-15]
         optimize: [debug, safe]
 
     steps:

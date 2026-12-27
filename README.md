@@ -1,7 +1,8 @@
 # dns for Zig
 
-[![Cross-platform tests](https://github.com/Pepijn98/DNSClient/actions/workflows/tests.yml/badge.svg?branch=master)](https://github.com/Pepijn98/DNSClient/actions/workflows/tests.yml?query=branch%3Amaster)
-Debug and ReleaseSafe on Windows, Linux and macOS
+[![Windows tests](https://github.com/Pepijn98/DNSClient/actions/workflows/tests-windows.yml/badge.svg?branch=master)](https://github.com/Pepijn98/DNSClient/actions/workflows/tests-windows.yml?query=branch%3Amaster)
+[![Linux tests](https://github.com/Pepijn98/DNSClient/actions/workflows/tests-linux.yml/badge.svg?branch=master)](https://github.com/Pepijn98/DNSClient/actions/workflows/tests-linux.yml?query=branch%3Amaster)
+[![macOS tests](https://github.com/Pepijn98/DNSClient/actions/workflows/tests-macos.yml/badge.svg?branch=master)](https://github.com/Pepijn98/DNSClient/actions/workflows/tests-macos.yml?query=branch%3Amaster)
 
 A client, server and wire codec for DNS over UDP and TCP, with multicast DNS,
 SRV discovery and built-in metrics. Targets **Zig 0.17.1** on Windows, Linux and
