@@ -1,34 +1,33 @@
 # dns for Zig
 
 A client, server and wire codec for DNS over UDP and TCP, with multicast DNS,
-SRV discovery and built-in metrics. Supports Zig 0.15+ on Windows, Linux and
-macOS without external dependencies or libc.
+SRV discovery and built-in metrics. Targets **Zig 0.17.1** on Windows, Linux and
+macOS. [Upgrading from 0.15.2](docs/development.md#moving-from-zig-0152)
 
 [Quick start](#quick-start) · [Usage](docs/usage.md) · [Monitoring](docs/monitoring.md) · [Benchmarks](docs/benchmarks.md) · [Development](docs/development.md)
 
 ## DNS lookup stats
 
-Local Windows x86-64 baseline, Zig 0.15.2, ReleaseSafe. Each row shows the median of five
-runs of 200 sequential lookups against a local resolver. **All 5,000 lookups
-returned the expected result**, including 1,000 NXDOMAIN replies.
+The client and resolver ran on the same GitHub runner, so these numbers
+exclude internet latency. Each cell shows median **queries/s · p95 in ms** across
+five rounds of 200 sequential lookups with Zig 0.17.1 in safe mode.
 
-| Lookup | Queries/s | p50 ms | p95 ms | p99 ms | RX bytes/query |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| A over UDP | 4,137.6 | 0.234 | 0.316 | 0.392 | 43 |
-| AAAA over UDP | 4,273.9 | 0.220 | 0.298 | 0.332 | 55 |
-| NXDOMAIN over UDP | 4,217.9 | 0.233 | 0.289 | 0.335 | 30 |
-| 40 A records over reused TCP | 18,117.1 | 0.050 | 0.084 | 0.116 | 668 |
-| 40 A records with UDP → TCP fallback | 1,204.6 | 0.819 | 0.972 | 1.129 | 696 |
+| Lookup | Windows | Linux | macOS |
+| --- | ---: | ---: | ---: |
+| A over UDP | 9,794 · 0.118 | 31,479 · 0.032 | 13,659 · 0.100 |
+| AAAA over UDP | 9,894 · 0.115 | 32,873 · 0.032 | 12,001 · 0.108 |
+| NXDOMAIN over UDP | 10,086 · 0.110 | 33,007 · 0.032 | 13,689 · 0.093 |
+| 40 A records, TCP reused | 21,805 · 0.053 | 26,277 · 0.041 | 13,096 · 0.112 |
+| 40 A records, UDP → TCP | 1,470 · 0.829 | 3,542 · 0.311 | 3,105 · 0.399 |
 
-The last two rows fetch the same answer. It exceeds the resolver’s 512-byte
-UDP limit, so every lookup in the last row receives a truncated reply and
-opens a new TCP connection. Loopback measurements exclude internet latency.
+The last two rows fetch the same reply. A truncated UDP response requires a
+fresh TCP connection unless the client can reuse one. With four callers and
+10% fallback, [TCP pooling](docs/usage.md#opt-in-tcp-pooling) cut p95 by 91%
+on Windows and 82% on Linux. On macOS, p95 barely changed and throughput fell 17%.
 
-**When does pooling help?** With four callers and 10% fallback, reusing TCP
-connections cut p95 from 1.027 to 0.397 ms and connections from 80 to 4.
-At 1% fallback, p95 rose slightly. [Pooling is opt-in](docs/usage.md#opt-in-tcp-pooling).
+Each runner also completed **one million lookups without a timeout or failure**.
 
-[Windows, Linux and macOS results](docs/benchmarks.md#runner-comparison) · [Million-query stress test](docs/benchmarks.md#sustained-load) · [Methodology](docs/benchmarks.md#reproduce-the-run)
+[Full results](docs/benchmarks.md#runner-comparison) · [Stress test and memory](docs/benchmarks.md#sustained-load) · [Methodology](docs/benchmarks.md#reproduce-the-run)
 
 ## Quick start
 

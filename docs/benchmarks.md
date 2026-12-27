@@ -6,17 +6,17 @@ These tests run the client and resolver on the same machine. Compare runs on the
 
 ## Runner comparison
 
-[GitHub Actions run 52020045685](https://github.com/Pepijn98/DNSClient/actions/runs/52020045685) · [Commit ab8243c](https://github.com/Pepijn98/DNSClient/commit/ab8243c876bd54ea292af0ada706423831f72f68) · [All 303 measurements (CSV)](benchmarks.csv)
+[Benchmark run 52024804598](https://github.com/Pepijn98/DNSClient/actions/runs/52024804598) · [Commit 6486b55](https://github.com/Pepijn98/DNSClient/commit/6486b556408681281fa04f5121262e482275dfa2) · [All 303 measurements (CSV)](benchmarks-0.17.1.csv)
 
 **3,195,000 lookups completed across three runners** on 26 December 2026
-using Zig 0.15.2 ReleaseSafe. Linux led for small UDP queries. macOS had the
-lowest p95 for a fresh TCP fallback. Pooling had its largest effect on
-Windows when four callers shared the client.
+using Zig 0.17.1 in safe mode. Linux had the highest median throughput for
+all five sequential scenarios. Pooling had the largest effect on Windows
+p95 latency when four callers shared the client and 10% of replies required TCP.
 
 | Hosted runner | Processor reported by the VM | Logical CPUs | RAM |
 | --- | --- | ---: | ---: |
-| Windows Server 2025 | AMD EPYC 7763, x86-64 | 2 | 8.0 GiB |
-| Ubuntu 24.04.5 | AMD EPYC 7763, x86-64 | 2 | 7.7 GiB |
+| Windows Server 2025 | AMD EPYC 9V45, x86-64 | 2 | 8.0 GiB |
+| Ubuntu 24.04.5 | AMD EPYC 9V45, x86-64 | 2 | 7.7 GiB |
 | macOS 15.8.3 | Apple M2 Pro, ARM64 | 5 | 14.0 GiB |
 
 Each platform used one VM. CPU architecture, available cores, scheduling
@@ -32,15 +32,18 @@ reply, a new TCP connection and the retry.
 
 | Lookup | Windows QPS | p95 ms | Linux QPS | p95 ms | macOS QPS | p95 ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| A over UDP | 4,367 | 0.255 | 16,529 | 0.075 | 13,268 | 0.101 |
-| AAAA over UDP | 4,462 | 0.250 | 16,660 | 0.076 | 13,409 | 0.099 |
-| NXDOMAIN over UDP | 4,458 | 0.247 | 17,253 | 0.076 | 13,419 | 0.102 |
-| 40 A records, TCP reused | 9,679 | 0.126 | 14,223 | 0.084 | 11,510 | 0.114 |
-| 40 A records, UDP → TCP | 849 | 1.369 | 3,121 | 0.376 | 3,401 | 0.357 |
+| A over UDP | 9,794 | 0.118 | 31,479 | 0.032 | 13,659 | 0.100 |
+| AAAA over UDP | 9,894 | 0.115 | 32,873 | 0.032 | 12,001 | 0.108 |
+| NXDOMAIN over UDP | 10,086 | 0.110 | 33,007 | 0.032 | 13,689 | 0.093 |
+| 40 A records, TCP reused | 21,805 | 0.053 | 26,277 | 0.041 | 13,096 | 0.112 |
+| 40 A records, UDP → TCP | 1,470 | 0.829 | 3,542 | 0.311 | 3,105 | 0.399 |
 
-The fallback throughput ranges overlapped. Linux recorded 3,039–3,192 QPS
-and macOS 2,795–3,665 QPS. The median difference is small relative to the
-variation on macOS.
+Compared with the [Zig 0.15.2 results](https://github.com/Pepijn98/DNSClient/blob/70a0dba7ba4f2fa94bf4a7dfca1d76212d9fcea4/docs/benchmarks.md#runner-comparison)
+([CSV](benchmarks.csv)), median UDP A throughput rose 124% on Windows,
+90% on Linux and 3% on macOS. Both x86 runners changed from AMD EPYC
+7763 to 9V45 processors. On macOS, fresh fallback throughput fell 9% and
+p95 increased from 0.357 to 0.399 ms. The two runs used different VMs,
+so these changes cannot be attributed to the compiler alone.
 
 ### When does pooling help?
 
@@ -50,19 +53,16 @@ all lookups, including those that finished over UDP.
 
 | Runner | QPS | p95 ms | p99 ms | TCP connections |
 | --- | ---: | ---: | ---: | ---: |
-| Windows | 4,170 → 7,812 | 6.189 → 0.768 | 10.815 → 2.406 | 80 → 4 |
-| Linux | 18,174 → 28,800 | 0.718 → 0.263 | 0.985 → 0.398 | 80 → 3 |
-| macOS | 25,213 → 24,492 | 0.388 → 0.309 | 0.468 → 0.461 | 80 → 4 |
+| Windows | 8,970 → 16,195 | 3.192 → 0.298 | 3.721 → 0.526 | 80 → 4 |
+| Linux | 24,881 → 54,007 | 0.732 → 0.132 | 1.100 → 0.235 | 80 → 4 |
+| macOS | 22,958 → 19,081 | 0.437 → 0.431 | 0.577 → 0.607 | 80 → 4 |
 
-- **10% fallback** — Pooling reduced median p95 by 88% on Windows, 63% on
-  Linux and 20% on macOS. Median QPS rose 87% and 58% on Windows and Linux,
-  respectively, and fell 3% on macOS. Changes compare the five-round medians.
-- **1% fallback** — With the same four callers, p95 rose on Windows and
-  macOS and fell on Linux. Check your own truncation rate before enabling
-  [TCP pooling](usage.md#opt-in-tcp-pooling).
-- **100% fallback** — Raising the cap from one to four increased median
-  throughput by 36% on Linux and 100% on macOS. On Windows, median QPS
-  changed by less than 1% while median waits dropped from 420 to zero.
+At 10% fallback, median p95 fell by 91% on Windows and 82% on Linux.
+On macOS, pooling saved 76 connections but throughput fell 17% and p99 rose
+from 0.577 to 0.607 ms. At 1% fallback on Windows, pooling reduced p99
+from 1.561 to 0.397 ms while p95 rose from 0.190 to 0.237 ms. Check both
+percentiles at your workload's truncation rate before enabling
+[TCP pooling](usage.md#opt-in-tcp-pooling).
 
 ### Sustained load
 
@@ -70,17 +70,22 @@ Each runner completed **1,000,000 lookups with zero timeouts and zero
 failures**. Four callers shared a one-connection pool. All 100,000 TCP
 fallbacks succeeded, with 99,999 reuses. No UDP socket setup retries occurred.
 
-| Runner | QPS | p50 ms | p95 ms | p99 ms | Pool waits | MaxRSS |
+| Runner | QPS | p50 ms | p95 ms | p99 ms | Pool waits | Peak memory |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Windows | 7,473 | 0.463 | 0.839 | 1.126 | 4,070 | 18M |
-| Linux | 31,712 | 0.109 | 0.260 | 0.382 | 21,058 | 20M |
-| macOS | 12,735 | 0.253 | 0.715 | 1.009 | 14,378 | 182M |
+| Windows | 18,387 | 0.203 | 0.319 | 0.408 | 4,945 | 13.4 MiB |
+| Linux | 59,987 | 0.057 | 0.139 | 0.215 | 19,597 | 12.5 MiB |
+| macOS | 10,918 | 0.319 | 0.763 | 1.024 | 15,114 | 17.5 MiB |
 
-Pool waits count acquisitions that encountered a busy connection. MaxRSS
-is Zig's reported peak memory for the benchmark process, including the
-resolver and the million-entry timing array. Operating systems account for
-memory differently. Repeat the macOS run and track memory over time before
-drawing conclusions about the higher peak.
+Pool waits count acquisitions that encountered a busy connection.
+`--measure-stress-udp` launches the stress test as a child process and reads
+its peak resident memory after exit. This includes the client, the resolver
+and the 8,000,000-byte timing array. It excludes the compiler and build runner.
+The CSV records the peak in bytes. Windows reports peak working set size.
+
+The earlier macOS peak of **182M** in Zig 0.15.2's build summary did not
+recur. This run peaked at **17.5 MiB**. A single high-water mark cannot
+explain the earlier spike or show how much memory remained live over time.
+The runners also differ in how they account for resident memory.
 
 ## Reproduce the run
 
@@ -88,13 +93,13 @@ Open [Loopback benchmarks](https://github.com/Pepijn98/DNSClient/actions/workflo
 and select **Run workflow**. Check **Include the million-query UDP stress test**
 to repeat the long run. Hardware and results appear in each job's log.
 
-To reproduce locally with Zig 0.15.2, run the first two commands in order
+To reproduce locally with Zig 0.17.1, run the first two commands in order
 five times, then the third once. The timers exclude compilation.
 
 ```sh
-zig build stats -Doptimize=ReleaseSafe --summary all -- --summary
-zig build stats -Doptimize=ReleaseSafe --summary all -- --benchmark-pool
-zig build stats -Doptimize=ReleaseSafe --summary all -- --stress-udp
+zig build stats -Doptimize=safe --summary all -- --summary
+zig build stats -Doptimize=safe --summary all -- --benchmark-pool
+zig build stats -Doptimize=safe --summary all -- --measure-stress-udp
 ```
 
 Each round covers five sequential scenarios of 200 lookups each, then
@@ -104,16 +109,16 @@ per-round p95s. The stress test is a single measurement per runner.
 Each runner uses the same scenario order, so load and accumulated socket
 state can influence later rows.
 
-The [CSV](benchmarks.csv) contains all 20 scenarios per round plus the
+The [CSV](benchmarks-0.17.1.csv) contains all 20 scenarios per round plus the
 stress run for each platform. A pool cap of zero disables pooling. Blank
 fields are inapplicable or absent from that workload's output.
 
 ## DNS lookup stats
 
 The following sections preserve the earlier local Windows measurements
-used in the README. They were collected separately from the hosted runs.
+from Zig 0.15.2. The commands use the current Zig 0.17.1 flags.
 
-Run `zig build stats -Doptimize=ReleaseSafe -- --summary` to compare lookup
+Run `zig build stats -Doptimize=safe -- --summary` to compare lookup
 paths against the [loopback resolver](../examples/stats.zig). Each run issues
 200 sequential queries per row with no pauses. The table shows the median
 of each metric across five runs on Windows x86-64 with Zig 0.15.2.
@@ -149,7 +154,7 @@ callers and 10% of replies truncated, enabling it cut p95 from 1.027 to
 throughput changed little and p95 was slightly higher.
 
 ```sh
-zig build stats -Doptimize=ReleaseSafe -- --benchmark-pool
+zig build stats -Doptimize=safe -- --benchmark-pool
 ```
 
 The [benchmark](../examples/pool_benchmark.zig) starts a fresh loopback resolver
@@ -188,7 +193,7 @@ how often another fallback arrives before a connection expires.
 ## UDP socket stress test
 
 ```sh
-zig build stats -Doptimize=ReleaseSafe -- --stress-udp
+zig build stats -Doptimize=safe -- --stress-udp
 ```
 
 This loopback run shares one UDP client across four callers for 1,000,000

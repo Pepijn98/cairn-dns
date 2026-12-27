@@ -13,7 +13,7 @@ zig build stats
 zig build stats -- --prometheus
 zig build stats -- --pool
 zig build stats -- --pool --prometheus
-zig build stats -Doptimize=ReleaseSafe -- --summary --pool
+zig build stats -Doptimize=safe -- --summary --pool
 ```
 
 ## Reading a snapshot
@@ -78,15 +78,15 @@ limit and [the loopback stress test](benchmarks.md#udp-socket-stress-test) for a
 
 ## TCP connections and fallbacks
 
-Sample output from `zig build stats -Doptimize=ReleaseSafe` on Windows.
+Sample output from `zig build stats -Doptimize=safe` on Windows.
 The connection time is included in the fallback time.
 
 ```text
 UDP truncated 5/50 (10.0%)
 
 Phase           OK   Failed   Timeout   Cancelled   Mean ms   P95 ms   P99 ms
-TCP connect      5        0         0           0     0.396    0.502    0.502
-TCP fallback     5        0         0           0     0.815    1.031    1.031
+TCP connect      5        0         0           0     0.421    0.629    0.629
+TCP fallback     5        0         0           0     0.844    1.106    1.106
 ```
 
 Each `dns.TcpStats` snapshot has four mutually exclusive counters. A completed
@@ -117,7 +117,7 @@ attempts too. The client borrows the monitor only during the connect call.
 Reusing a connection does not add samples. UDP retries stay on the UDP client.
 
 ```zig
-// Keep this monitor across attempts. Here addr is a std.net.Address.
+// Keep this monitor across attempts. Here addr is a std.Io.net.IpAddress.
 var monitor: dns.TcpConnectMonitor = .{};
 const tcp = dns.Client.connect(allocator, .{
     .server = addr,

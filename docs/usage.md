@@ -4,16 +4,14 @@
 
 ## Client
 
-Import the module as `dns`. The examples below use Zig 0.15 and assume an allocator named `allocator`. Use a thread-safe allocator for concurrent callers. Replace the resolver address with one you trust. Use `.tcp` in place of `.udp` for a persistent TCP connection.
+Import the module as `dns`. The examples below use Zig 0.17.1 and assume an allocator named `allocator`. Use a thread-safe allocator for concurrent callers. Replace the resolver address with one you trust. Use `.tcp` in place of `.udp` for a persistent TCP connection.
 
 ```zig
 const std = @import("std");
 const dns = @import("dns");
 
 pub fn main() !void {
-    var gpa: std.heap.GeneralPurposeAllocator(.{}) = .{};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+    const allocator = std.heap.smp_allocator;
 
     const client = try dns.Client.connectIp(allocator, "8.8.8.8", 53, .udp);
     defer client.deinit();
@@ -81,7 +79,7 @@ clients already reuse their connection.
 
 ```zig
 const client = try dns.Client.connect(allocator, .{
-    .server = try std.net.Address.parseIp("127.0.0.1", 53),
+    .server = try std.Io.net.IpAddress.parse("127.0.0.1", 53),
     .transport = .udp,
     .tcp_pool = .{ .enabled = true },
 });
@@ -174,7 +172,7 @@ returns error.CollectionLimit and discards the partial collection.
 
 ```zig
 const MyHandler = struct {
-    fn handle(_: *MyHandler, _: std.mem.Allocator, query: dns.Message, _: dns.RequestContext) anyerror!dns.Message {
+    fn handle(_: *@This(), _: std.mem.Allocator, query: dns.Message, _: dns.RequestContext) anyerror!dns.Message {
         return dns.server.errorResponse(query, .name_error);
     }
 };

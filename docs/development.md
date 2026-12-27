@@ -2,22 +2,31 @@
 
 [README](../README.md) · [Parser tests](#dns-parser-fuzz-tests) · [Source map](#source-map)
 
+## Moving from Zig 0.15.2
+
+- Build with Zig 0.17.1. Use `-Doptimize=debug` (the default) or `-Doptimize=safe`. The CI job labels remain Debug and ReleaseSafe.
+- Use `std.Io.net.IpAddress` for resolver addresses, A/AAAA results, server peers and SRV callbacks. Replace `std.net.Address.parseIp(host, port)` with `std.Io.net.IpAddress.parse(host, port)`. `Client.connectIp` still takes a string and port.
+- The DNS client stays synchronous. Use `dns.net.Deadline.init(ms)` for a monotonic deadline. The underlying timestamps now use `std.Io.Timestamp`.
+- For low-level socket users, `dns.net.recvFrom` takes an optional pointer to an IP address for the sender. The helper handles native socket address lengths internally.
+
 ## Build & Test
 
 To test all three platforms, open [Cross-platform tests](https://github.com/Pepijn98/DNSClient/actions/workflows/tests.yml)
 on GitHub, choose **Run workflow** and select a branch. The workflow
 also runs when its definition changes on `main`. It checks formatting, builds
-the library and runs the full suite with Zig 0.15.2 in Debug and ReleaseSafe
-on Windows, Ubuntu and macOS. Each job reports its result independently.
+the library and runs the full suite with Zig 0.17.1 in Debug and ReleaseSafe
+on Windows, Ubuntu and macOS. The [migration run](https://github.com/Pepijn98/DNSClient/actions/runs/52024795789)
+passed 86 tests per mode on Linux and macOS and 90 on Windows, including
+four extra tests for Windows TCP connection setup.
 
-To run the same checks locally, use Zig 0.15.2 from the repository root.
+To run the same checks locally, use Zig 0.17.1 from the repository root.
 
 ```sh
 zig fmt --check build.zig build.zig.zon src tests examples
 zig build
-zig build -Doptimize=ReleaseSafe
+zig build -Doptimize=safe
 zig build test --summary all
-zig build test -Doptimize=ReleaseSafe --summary all
+zig build test -Doptimize=safe --summary all
 ```
 
 Tests run offline. Network integration tests use loopback. The normal suite includes
@@ -37,7 +46,7 @@ are tested even when the OS has plenty of free sockets. Register new test roots 
 
 ```sh
 zig build fuzz --summary all
-zig build fuzz -Dfuzz-cases=100000 -Dfuzz-seed=0 -Doptimize=ReleaseSafe
+zig build fuzz -Dfuzz-cases=100000 -Dfuzz-seed=0 -Doptimize=safe
 zig build fuzz -Dfuzz-cases=1 -Dfuzz-seed=12345
 ```
 
@@ -69,5 +78,5 @@ using those names as the implementation moves between files.
 | Multicast | [MulticastClient](../src/multicast.zig) selects the interface and sends mDNS queries. [Collection](../src/client/multicast.zig) matches, deduplicates and limits responses. |
 | [Protocol API](../src/protocol.zig) | [Type definitions](../src/protocol/types.zig) cover headers, names, records and TXT data. The [reader](../src/protocol/reader.zig) validates wire data and bounds allocation. The [writer](../src/protocol/writer.zig) compresses names. [Framing](../src/protocol/frame.zig) handles TCP length prefixes. |
 | Monitoring | [Client statistics](../src/stats.zig) track outcomes and [latency histograms](../src/stats/latency.zig). The [Prometheus exporter](../src/stats/prometheus.zig) serializes snapshots. |
-| Networking | [Socket helpers](../src/net.zig) cover UDP, TCP, multicast, deadlines and resolver configuration. [Windows TCP setup](../src/windows_connect.zig) uses Winsock. |
+| Networking | [Socket helpers](../src/net.zig) cover UDP, TCP, multicast, deadlines and resolver configuration. [Native sockets](../src/socket.zig) and [Winsock bindings](../src/winsock.zig) support [Windows TCP setup](../src/windows_connect.zig). [Runtime helpers](../src/runtime.zig) provide synchronization and monotonic time. |
 | Server | [Server](../src/server.zig) runs UDP and TCP handlers with per-request arenas, UDP truncation and connection limits. |
