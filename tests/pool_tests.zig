@@ -355,11 +355,23 @@ test "an idle peer FIN is evicted before reuse and a replacement is opened" {
     const c = try connect(&server, .{ .enabled = true }, 3000);
     defer c.deinit();
     try lookup(c, "large.test");
-    const guard = dns.net.Deadline.init(2500);
-    while (server.tcpWorkerCount() != 0 and guard.remaining() > 0) rt.sleep(std.time.ns_per_ms);
-    try testing.expectEqual(0, server.tcpWorkerCount());
+
+    // A worker can reply before the server counts it. Wait for EOF on the
+    // idle connection itself, keeping the reaper from closing it mid-check.
+    {
+        const pool = c.pool.?;
+        pool.mutex.lock();
+        defer pool.mutex.unlock();
+        try testing.expectEqual(1, pool.counters.idle);
+        const sock = pool.entries[0].sock;
+        try testing.expect(try dns.net.waitReadable(sock, 2500));
+        var byte: [1]u8 = undefined;
+        try testing.expectEqual(0, try dns.net.recv(sock, &byte, dns.net.sockets.MSG.PEEK));
+    }
+
     try lookup(c, "large.test");
     const s = c.stats();
+    try testing.expectEqual(0, s.pool.hits);
     try testing.expectEqual(1, s.pool.stale_evictions);
     try testing.expectEqual(1, s.pool.reconnect_attempts);
     try testing.expectEqual(0, s.pool.reconnect_failures);
