@@ -1,7 +1,7 @@
 # Cairn
 
 [![Minimum Zig version 0.17.1](https://img.shields.io/badge/Zig-0.17.1-F7A41D?logo=zig&logoColor=white)](build.zig.zon)
-[![Package version 2.0.0](https://img.shields.io/badge/version-2.0.0-007EC6)](build.zig.zon)
+[![Latest GitHub release](https://img.shields.io/github/v/release/Pepijn98/cairn-dns?label=version&color=007EC6)](https://github.com/Pepijn98/cairn-dns/releases/latest)
 [![Documentation wiki](https://img.shields.io/badge/docs-Wiki-8250DF?logo=github&logoColor=white)](https://github.com/Pepijn98/cairn-dns/wiki)
 [![code coverage](https://img.shields.io/badge/code%20coverage-95.1%25-2DA44E)](#test-coverage)
 [![Protocols UDP, TCP and mDNS](https://img.shields.io/badge/protocols-UDP%20%7C%20TCP%20%7C%20mDNS-008080)](https://github.com/Pepijn98/cairn-dns/wiki/Usage)
@@ -19,7 +19,31 @@ built-in metrics. [Upgrading from 0.15.2](https://github.com/Pepijn98/cairn-dns/
 > direction. Cairn began as a port of
 > [orlandos-nl/DNSClient](https://github.com/orlandos-nl/DNSClient).
 
-[Quick start](#quick-start) · [Wiki](https://github.com/Pepijn98/cairn-dns/wiki) · [Usage](https://github.com/Pepijn98/cairn-dns/wiki/Usage) · [Monitoring](https://github.com/Pepijn98/cairn-dns/wiki/Monitoring) · [Benchmarks](https://github.com/Pepijn98/cairn-dns/wiki/Benchmarks) · [Development](https://github.com/Pepijn98/cairn-dns/wiki/Development) · [Roadmap](ROADMAP.md)
+[Installation](#installation) · [Quick start](#quick-start) · [Wiki](https://github.com/Pepijn98/cairn-dns/wiki) · [Usage](https://github.com/Pepijn98/cairn-dns/wiki/Usage) · [Monitoring](https://github.com/Pepijn98/cairn-dns/wiki/Monitoring) · [Benchmarks](https://github.com/Pepijn98/cairn-dns/wiki/Benchmarks) · [Development](https://github.com/Pepijn98/cairn-dns/wiki/Development) · [Roadmap](ROADMAP.md)
+
+## Installation
+
+From your Zig project's root (the directory containing `build.zig.zon`), run
+this command to pin Cairn to v2.0.0.
+
+```sh
+zig fetch --save=cairn_dns https://github.com/Pepijn98/cairn-dns/archive/refs/tags/v2.0.0.tar.gz
+```
+
+In `build.zig`, add the `dns` module after creating your executable with
+`b.addExecutable`. This example uses the `exe`, `target` and `optimize`
+variables from `zig init`.
+
+```zig
+const cairn = b.dependency("cairn_dns", .{
+    .target = target,
+    .optimize = optimize,
+});
+exe.root_module.addImport("dns", cairn.module("dns"));
+```
+
+Import the module with `const dns = @import("dns");` in your Zig code.
+See the [IPv4 lookup example](#look-up-an-ipv4-address) for a complete program.
 
 ## DNS lookup stats
 
@@ -46,8 +70,9 @@ Each runner also completed **one million lookups without a timeout or failure**.
 
 ## Quick start
 
-From the repository root, build the library, run the offline tests and try
-the live statistics demo against a loopback resolver.
+To try Cairn from source, run these commands from the root of the Cairn
+repository. They build the library, run the offline tests and start a live
+statistics demo against a loopback resolver.
 
 ```sh
 zig build
