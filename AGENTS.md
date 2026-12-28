@@ -1,17 +1,17 @@
 # AGENTS.md
 
-Guidelines for coding agents working in `DNSClient`.
+Guidelines for coding agents working on Cairn (`cairn-dns`).
 
 ## Project overview
 
-- **Library:** `dns` Zig module (package `dns_client`, v2.0.0) — synchronous DNS
+- **Library:** `dns` Zig module (package `cairn_dns`, v2.0.0) — synchronous DNS
   client, server, and wire codec with UDP/TCP, mDNS, SRV discovery, and metrics.
 - **Target:** **Zig 0.17.1** on Windows, Linux, and macOS.
 - **Dependencies:** None (`build.zig.zon`). Keep new dependencies optional or
   avoided where practical.
 - **Related wiki repo:** Documentation and benchmark CSVs live separately at
   `F:\Projects\zig\DNSClient.wiki`
-  (`https://github.com/Pepijn98/DNSClient.wiki.git`). When changing docs or
+  (`https://github.com/Pepijn98/cairn-dns.wiki.git`). When changing docs or
   links across `README.md`, `ROADMAP.md`, and the wiki, verify target pages and
   heading anchors in both repos.
 
@@ -36,7 +36,7 @@ zig build stats                # Loopback metrics demo (examples/stats.zig)
 - `tests/` — Unit/integration suites (`*_tests.zig`), `parser_fuzz.zig`, and
   `support/`.
 - `examples/` — `stats.zig` and `pool_benchmark.zig`.
-- `ROADMAP.md` — Proposed milestones and standalone `dns` tool checklist.
+- `ROADMAP.md` — Proposed milestones and Auger CLI (`auger-dns`) checklist.
 - `.github/workflows/` — `tests-windows.yml`, `tests-linux.yml`,
   `tests-macos.yml`, `tests.yml`, `coverage.yml`, `benchmarks.yml`.
 

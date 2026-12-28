@@ -1,20 +1,20 @@
-# dns for Zig
+# Cairn
 
 [![Minimum Zig version 0.17.1](https://img.shields.io/badge/Zig-0.17.1-F7A41D?logo=zig&logoColor=white)](build.zig.zon)
 [![Package version 2.0.0](https://img.shields.io/badge/version-2.0.0-007EC6)](build.zig.zon)
-[![Documentation wiki](https://img.shields.io/badge/docs-Wiki-8250DF?logo=github&logoColor=white)](https://github.com/Pepijn98/DNSClient/wiki)
+[![Documentation wiki](https://img.shields.io/badge/docs-Wiki-8250DF?logo=github&logoColor=white)](https://github.com/Pepijn98/cairn-dns/wiki)
 [![code coverage](https://img.shields.io/badge/code%20coverage-95.1%25-2DA44E)](#test-coverage)
-[![Protocols UDP, TCP and mDNS](https://img.shields.io/badge/protocols-UDP%20%7C%20TCP%20%7C%20mDNS-008080)](https://github.com/Pepijn98/DNSClient/wiki/Usage)
+[![Protocols UDP, TCP and mDNS](https://img.shields.io/badge/protocols-UDP%20%7C%20TCP%20%7C%20mDNS-008080)](https://github.com/Pepijn98/cairn-dns/wiki/Usage)
 
-[![Windows tests](https://github.com/Pepijn98/DNSClient/actions/workflows/tests-windows.yml/badge.svg?branch=master)](https://github.com/Pepijn98/DNSClient/actions/workflows/tests-windows.yml?query=branch%3Amaster)
-[![Linux tests](https://github.com/Pepijn98/DNSClient/actions/workflows/tests-linux.yml/badge.svg?branch=master)](https://github.com/Pepijn98/DNSClient/actions/workflows/tests-linux.yml?query=branch%3Amaster)
-[![macOS tests](https://github.com/Pepijn98/DNSClient/actions/workflows/tests-macos.yml/badge.svg?branch=master)](https://github.com/Pepijn98/DNSClient/actions/workflows/tests-macos.yml?query=branch%3Amaster)
+[![Windows tests](https://github.com/Pepijn98/cairn-dns/actions/workflows/tests-windows.yml/badge.svg?branch=master)](https://github.com/Pepijn98/cairn-dns/actions/workflows/tests-windows.yml?query=branch%3Amaster)
+[![Linux tests](https://github.com/Pepijn98/cairn-dns/actions/workflows/tests-linux.yml/badge.svg?branch=master)](https://github.com/Pepijn98/cairn-dns/actions/workflows/tests-linux.yml?query=branch%3Amaster)
+[![macOS tests](https://github.com/Pepijn98/cairn-dns/actions/workflows/tests-macos.yml/badge.svg?branch=master)](https://github.com/Pepijn98/cairn-dns/actions/workflows/tests-macos.yml?query=branch%3Amaster)
 
-A client, server and wire codec for DNS over UDP and TCP, with multicast DNS,
-SRV discovery and built-in metrics. Targets **Zig 0.17.1** on Windows, Linux and
-macOS. [Upgrading from 0.15.2](https://github.com/Pepijn98/DNSClient/wiki/Development#moving-from-zig-0152)
+Cairn is a DNS client, server and wire codec for **Zig 0.17.1** on Windows,
+Linux and macOS. It supports UDP, TCP, multicast DNS, SRV discovery and
+built-in metrics. [Upgrading from 0.15.2](https://github.com/Pepijn98/cairn-dns/wiki/Development#moving-from-zig-0152)
 
-[Quick start](#quick-start) · [Wiki](https://github.com/Pepijn98/DNSClient/wiki) · [Usage](https://github.com/Pepijn98/DNSClient/wiki/Usage) · [Monitoring](https://github.com/Pepijn98/DNSClient/wiki/Monitoring) · [Benchmarks](https://github.com/Pepijn98/DNSClient/wiki/Benchmarks) · [Development](https://github.com/Pepijn98/DNSClient/wiki/Development) · [Roadmap](ROADMAP.md)
+[Quick start](#quick-start) · [Wiki](https://github.com/Pepijn98/cairn-dns/wiki) · [Usage](https://github.com/Pepijn98/cairn-dns/wiki/Usage) · [Monitoring](https://github.com/Pepijn98/cairn-dns/wiki/Monitoring) · [Benchmarks](https://github.com/Pepijn98/cairn-dns/wiki/Benchmarks) · [Development](https://github.com/Pepijn98/cairn-dns/wiki/Development) · [Roadmap](ROADMAP.md)
 
 ## DNS lookup stats
 
@@ -32,12 +32,12 @@ five rounds of 200 sequential lookups with Zig 0.17.1 in safe mode.
 
 The last two rows fetch the same reply. A truncated UDP response requires a
 fresh TCP connection unless the client can reuse one. With four callers and
-10% fallback, [TCP pooling](https://github.com/Pepijn98/DNSClient/wiki/Usage#opt-in-tcp-pooling) cut p95 by 91%
+10% fallback, [TCP pooling](https://github.com/Pepijn98/cairn-dns/wiki/Usage#opt-in-tcp-pooling) cut p95 by 91%
 on Windows and 82% on Linux. On macOS, p95 barely changed and throughput fell 17%.
 
 Each runner also completed **one million lookups without a timeout or failure**.
 
-[Full results](https://github.com/Pepijn98/DNSClient/wiki/Benchmarks#runner-comparison) · [Stress test and memory](https://github.com/Pepijn98/DNSClient/wiki/Benchmarks#sustained-load) · [Methodology](https://github.com/Pepijn98/DNSClient/wiki/Benchmarks#reproduce-the-run)
+[Full results](https://github.com/Pepijn98/cairn-dns/wiki/Benchmarks#runner-comparison) · [Stress test and memory](https://github.com/Pepijn98/cairn-dns/wiki/Benchmarks#sustained-load) · [Methodology](https://github.com/Pepijn98/cairn-dns/wiki/Benchmarks#reproduce-the-run)
 
 ## Quick start
 
@@ -52,8 +52,8 @@ zig build stats
 
 ### Look up an IPv4 address
 
-Import [the library](src/root.zig) as `dns`. This example sends a query to
-`8.8.8.8`. Replace it with your preferred resolver.
+The `cairn_dns` package exports the [`dns` module](src/root.zig).
+This example queries `8.8.8.8`. Replace it with your preferred resolver.
 
 ```zig
 const std = @import("std");
@@ -78,7 +78,7 @@ status and truncation flag.
 
 ## Test coverage
 
-The [coverage workflow](https://github.com/Pepijn98/DNSClient/actions/workflows/coverage.yml)
+The [coverage workflow](https://github.com/Pepijn98/cairn-dns/actions/workflows/coverage.yml)
 runs on every push to `master`. It uses OpenCppCoverage to measure Windows Debug
 line coverage in `src/`, counting each executable line once across all test
 binaries. The badge shows the latest successful measurement.
@@ -87,10 +87,10 @@ binaries. The badge shows the latest successful measurement.
 
 | Task | Where to start |
 | --- | --- |
-| Configure a resolver or reuse connections | [Client examples](https://github.com/Pepijn98/DNSClient/wiki/Usage#client) · [TCP pool settings](https://github.com/Pepijn98/DNSClient/wiki/Usage#opt-in-tcp-pooling) · [Cancellation](https://github.com/Pepijn98/DNSClient/wiki/Usage#cooperative-cancellation) |
-| Discover services or parse packets | [SRV](https://github.com/Pepijn98/DNSClient/wiki/Usage#srv-operation-budgets) · [mDNS](https://github.com/Pepijn98/DNSClient/wiki/Usage#multicast-dns) · [Wire format](https://github.com/Pepijn98/DNSClient/wiki/Usage#wire-format) |
-| Run a DNS server | [Server example](https://github.com/Pepijn98/DNSClient/wiki/Usage#dns-server) · [UDP limits](https://github.com/Pepijn98/DNSClient/wiki/Usage#server-exposure-and-udp-limits) · [TCP limits](https://github.com/Pepijn98/DNSClient/wiki/Usage#tcp-server-limits) |
-| Monitor a client | [Counters and latency](https://github.com/Pepijn98/DNSClient/wiki/Monitoring#reading-a-snapshot) · [Socket health](https://github.com/Pepijn98/DNSClient/wiki/Monitoring#udp-socket-health) · [Prometheus](https://github.com/Pepijn98/DNSClient/wiki/Monitoring#prometheus) |
-| Reproduce results or contribute | [Benchmarks](https://github.com/Pepijn98/DNSClient/wiki/Benchmarks) · [Tests and fuzzing](https://github.com/Pepijn98/DNSClient/wiki/Development) · [Source map](https://github.com/Pepijn98/DNSClient/wiki/Development#source-map) |
+| Configure a resolver or reuse connections | [Client examples](https://github.com/Pepijn98/cairn-dns/wiki/Usage#client) · [TCP pool settings](https://github.com/Pepijn98/cairn-dns/wiki/Usage#opt-in-tcp-pooling) · [Cancellation](https://github.com/Pepijn98/cairn-dns/wiki/Usage#cooperative-cancellation) |
+| Discover services or parse packets | [SRV](https://github.com/Pepijn98/cairn-dns/wiki/Usage#srv-operation-budgets) · [mDNS](https://github.com/Pepijn98/cairn-dns/wiki/Usage#multicast-dns) · [Wire format](https://github.com/Pepijn98/cairn-dns/wiki/Usage#wire-format) |
+| Run a DNS server | [Server example](https://github.com/Pepijn98/cairn-dns/wiki/Usage#dns-server) · [UDP limits](https://github.com/Pepijn98/cairn-dns/wiki/Usage#server-exposure-and-udp-limits) · [TCP limits](https://github.com/Pepijn98/cairn-dns/wiki/Usage#tcp-server-limits) |
+| Monitor a client | [Counters and latency](https://github.com/Pepijn98/cairn-dns/wiki/Monitoring#reading-a-snapshot) · [Socket health](https://github.com/Pepijn98/cairn-dns/wiki/Monitoring#udp-socket-health) · [Prometheus](https://github.com/Pepijn98/cairn-dns/wiki/Monitoring#prometheus) |
+| Reproduce results or contribute | [Benchmarks](https://github.com/Pepijn98/cairn-dns/wiki/Benchmarks) · [Tests and fuzzing](https://github.com/Pepijn98/cairn-dns/wiki/Development) · [Source map](https://github.com/Pepijn98/cairn-dns/wiki/Development#source-map) |
 
 Originally ported from [orlandos-nl/DNSClient](https://github.com/orlandos-nl/DNSClient).

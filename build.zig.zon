@@ -1,7 +1,7 @@
 .{
-    .name = .dns_client,
+    .name = .cairn_dns,
     .version = "2.0.0",
-    .fingerprint = 0x2ee33c91f18c8d01,
+    .fingerprint = 0x0fa27f9df18c8d01,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{

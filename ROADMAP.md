@@ -1,22 +1,22 @@
-# DNSClient roadmap
+# Cairn roadmap
 
-DNSClient 2.0.0 targets Zig 0.17.1 on Windows, Linux and macOS. The next
-priorities are more reliable tests, a standalone DNS tool and simpler access
+Cairn 2.0.0 targets Zig 0.17.1 on Windows, Linux and macOS. The next
+priorities are more reliable tests, the Auger CLI and simpler access
 to records the codec already understands.
 
 The versions below group proposals. Scope and release dates remain open.
-See the [wiki roadmap](https://github.com/Pepijn98/DNSClient/wiki/Roadmap)
-for CLI examples and the [usage guide](https://github.com/Pepijn98/DNSClient/wiki/Usage)
+See the [wiki roadmap](https://github.com/Pepijn98/cairn-dns/wiki/Roadmap)
+for CLI examples and the [usage guide](https://github.com/Pepijn98/cairn-dns/wiki/Usage)
 for features available today.
 
 ## Standalone DNS tool
 
-Start with a small `dns` executable that uses the public library API. Build it
+Build Auger (`auger-dns`) using Cairn’s public API. Offer it
 alongside the library as an optional target so library users can keep their
 existing build. The first prototype can use the current message codec while
 the typed lookup helpers take shape.
 
-- [ ] **Look up records.** Support `dns lookup example.com`, record selection,
+- [ ] **Look up records.** Support `auger-dns lookup example.com`, record selection,
   an explicit resolver and forced TCP. Show the responding server, DNS status,
   answers and TTLs.
 - [ ] **Reverse an address.** Accept IPv4 and IPv6 and display PTR answers.
