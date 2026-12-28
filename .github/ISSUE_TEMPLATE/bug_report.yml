@@ -1,0 +1,51 @@
+name: Bug report
+description: Report unexpected behavior in Cairn with a reproducible example.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For suspected vulnerabilities, follow the [security policy](https://github.com/Pepijn98/cairn-dns/blob/master/SECURITY.md).
+        Remove credentials, private hostnames and addresses from examples and logs.
+  - type: input
+    id: cairn-version
+    attributes:
+      label: Cairn version or commit
+      description: Use the package version or the output of `git rev-parse --short HEAD`.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Zig version, operating system and architecture
+      placeholder: "Zig 0.17.1, Windows 11, x86_64, Debug"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: |
+        Include the smallest Zig example or command that triggers the bug.
+        For DNS queries, mention the record type, transport and any timeout or pooling settings.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead?
+      description: Include the exact error if available. For intermittent failures, say how often they occur.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Additional diagnostics
+      description: Paste relevant sanitized output, a stack trace or a parser replay command.
+      render: text
