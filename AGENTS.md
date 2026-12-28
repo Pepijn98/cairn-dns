@@ -9,15 +9,15 @@ Guidelines for coding agents working on Cairn (`cairn-dns`).
 - **Target:** **Zig 0.17.1** on Windows, Linux, and macOS.
 - **Dependencies:** None (`build.zig.zon`). Keep new dependencies optional or
   avoided where practical.
-- **Related wiki repo:** Documentation and benchmark CSVs live separately at
-  `F:\Projects\zig\cairn-dns.wiki`
-  (`https://github.com/Pepijn98/cairn-dns.wiki.git`). When changing docs or
+- **Related wiki repo:** Documentation and benchmark CSVs live in the
+  [Cairn wiki](https://github.com/Pepijn98/cairn-dns/wiki). Its Git remote is
+  `https://github.com/Pepijn98/cairn-dns.wiki.git`. When changing docs or
   links across `README.md`, `ROADMAP.md`, and the wiki, verify target pages and
   heading anchors in both repos.
 
 ## Build, test, and run commands
 
-Run from `F:\Projects\zig\cairn-dns`:
+Run these commands from the repository root.
 
 ```sh
 zig build                      # Build static libdns (src/root.zig)
@@ -66,6 +66,6 @@ session hits a usage limit or gets switched mid-task:
    decisions, and the exact next step. Keep it short.
 3. **When taking over** (e.g., `"Continue from HANDOFF.md"`), read
    `HANDOFF.md` first, then verify actual state with `git status` and
-   `git diff` in `F:\Projects\zig\cairn-dns` (and
-   `F:\Projects\zig\cairn-dns.wiki` if docs/wiki are involved) before editing.
+   `git diff` in the project repository before editing. Repeat these checks in
+   the local wiki clone when working on wiki pages or links.
 4. **Never write secrets, tokens, or credentials** into `HANDOFF.md`.
