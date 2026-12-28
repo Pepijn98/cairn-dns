@@ -14,6 +14,11 @@ Cairn is a DNS client, server and wire codec for **Zig 0.17.1** on Windows,
 Linux and macOS. It supports UDP, TCP, multicast DNS, SRV discovery and
 built-in metrics. [Upgrading from 0.15.2](https://github.com/Pepijn98/cairn-dns/wiki/Development#moving-from-zig-0152)
 
+> [!NOTE]
+> OpenAI Codex generated Cairn's entire Zig codebase under the maintainer's
+> direction. Cairn began as a port of
+> [orlandos-nl/DNSClient](https://github.com/orlandos-nl/DNSClient).
+
 [Quick start](#quick-start) · [Wiki](https://github.com/Pepijn98/cairn-dns/wiki) · [Usage](https://github.com/Pepijn98/cairn-dns/wiki/Usage) · [Monitoring](https://github.com/Pepijn98/cairn-dns/wiki/Monitoring) · [Benchmarks](https://github.com/Pepijn98/cairn-dns/wiki/Benchmarks) · [Development](https://github.com/Pepijn98/cairn-dns/wiki/Development) · [Roadmap](ROADMAP.md)
 
 ## DNS lookup stats
@@ -92,5 +97,3 @@ binaries. The badge shows the latest successful measurement.
 | Run a DNS server | [Server example](https://github.com/Pepijn98/cairn-dns/wiki/Usage#dns-server) · [UDP limits](https://github.com/Pepijn98/cairn-dns/wiki/Usage#server-exposure-and-udp-limits) · [TCP limits](https://github.com/Pepijn98/cairn-dns/wiki/Usage#tcp-server-limits) |
 | Monitor a client | [Counters and latency](https://github.com/Pepijn98/cairn-dns/wiki/Monitoring#reading-a-snapshot) · [Socket health](https://github.com/Pepijn98/cairn-dns/wiki/Monitoring#udp-socket-health) · [Prometheus](https://github.com/Pepijn98/cairn-dns/wiki/Monitoring#prometheus) |
 | Reproduce results or contribute | [Benchmarks](https://github.com/Pepijn98/cairn-dns/wiki/Benchmarks) · [Tests and fuzzing](https://github.com/Pepijn98/cairn-dns/wiki/Development) · [Source map](https://github.com/Pepijn98/cairn-dns/wiki/Development#source-map) |
-
-Originally ported from [orlandos-nl/DNSClient](https://github.com/orlandos-nl/DNSClient).
