@@ -24,7 +24,7 @@ built-in metrics. [Upgrading from 0.15.2](https://github.com/Pepijn98/cairn-dns/
 ## Installation
 
 From your Zig project's root (the directory containing `build.zig.zon`), run
-this command to pin Cairn to v2.0.0.
+this command to pin Cairn to the latest stable release.
 
 ```sh
 zig fetch --save=cairn_dns https://github.com/Pepijn98/cairn-dns/archive/refs/tags/v2.0.0.tar.gz
